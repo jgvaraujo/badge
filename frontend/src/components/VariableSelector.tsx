@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 
 export type VariableFilter = "all" | "modeled" | "candidates";
 
@@ -18,7 +18,10 @@ interface VariableSelectorProps {
 
 export function VariableSelector({ variables, selected, onSelect }: VariableSelectorProps) {
   const [filter, setFilter] = useState<VariableFilter>("all");
+  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -30,6 +33,7 @@ export function VariableSelector({ variables, selected, onSelect }: VariableSele
     });
   }, [variables, filter, query]);
 
+  const selectedOpt = variables.find((v) => v.name === selected) ?? null;
   const selectedIndex = filtered.findIndex((v) => v.name === selected);
 
   const go = (delta: number) => {
@@ -41,11 +45,39 @@ export function VariableSelector({ variables, selected, onSelect }: VariableSele
     onSelect(filtered[next].name);
   };
 
-  const sigDot = (sig: VariableOption["significance"], inModel: boolean) => {
-    if (!inModel) return "bg-slate-400";
-    if (sig === "insignificant") return "bg-red-500";
-    if (sig === "borderline") return "bg-amber-500";
-    return "bg-emerald-500";
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setQuery("");
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        setQuery("");
+      }
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (open) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [open]);
+
+  const pick = (name: string) => {
+    onSelect(name);
+    setOpen(false);
+    setQuery("");
   };
 
   return (
@@ -55,7 +87,9 @@ export function VariableSelector({ variables, selected, onSelect }: VariableSele
           Variável One-Way
           <span className="ml-2 font-normal tabular-nums text-slate-400">
             {selectedIndex >= 0 ? selectedIndex + 1 : "—"} / {filtered.length}
-            {filtered.length !== variables.length ? ` (${variables.length} total)` : ""}
+            {filtered.length !== variables.length || query
+              ? ` (${variables.length} total)`
+              : ""}
           </span>
         </span>
         <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
@@ -81,33 +115,102 @@ export function VariableSelector({ variables, selected, onSelect }: VariableSele
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[200px] flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Buscar variável..."
-            className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-          />
-        </div>
+        <div ref={rootRef} className="relative min-w-[240px] flex-1">
+          <div
+            className={`flex items-center gap-2 rounded-lg border bg-white px-2.5 py-1.5 ${
+              open ? "border-indigo-500 ring-1 ring-indigo-200" : "border-slate-300"
+            }`}
+          >
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <input
+              ref={inputRef}
+              type="text"
+              role="combobox"
+              aria-expanded={open}
+              aria-controls="variable-combobox-list"
+              aria-autocomplete="list"
+              value={open ? query : selected ?? ""}
+              placeholder="Buscar ou selecionar variável..."
+              onFocus={() => {
+                setOpen(true);
+                setQuery("");
+              }}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setOpen(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && filtered.length > 0) {
+                  e.preventDefault();
+                  pick(filtered[0].name);
+                }
+                if (e.key === "ArrowDown" && filtered.length > 0) {
+                  e.preventDefault();
+                  const idx = Math.max(0, selectedIndex);
+                  const next = filtered[Math.min(idx + 1, filtered.length - 1)];
+                  if (next) onSelect(next.name);
+                }
+                if (e.key === "ArrowUp" && filtered.length > 0) {
+                  e.preventDefault();
+                  const idx = selectedIndex < 0 ? 0 : selectedIndex;
+                  const next = filtered[Math.max(idx - 1, 0)];
+                  if (next) onSelect(next.name);
+                }
+              }}
+              className={`min-w-0 flex-1 bg-transparent text-xs outline-none ${
+                !open && selectedOpt?.inModel
+                  ? "font-semibold text-emerald-700"
+                  : "text-slate-800"
+              }`}
+            />
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={() => {
+                setOpen((v) => !v);
+                if (!open) setQuery("");
+              }}
+              className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              aria-label="Abrir lista"
+            >
+              <ChevronDown className={`h-3.5 w-3.5 transition ${open ? "rotate-180" : ""}`} />
+            </button>
+          </div>
 
-        <select
-          value={selected ?? ""}
-          onChange={(e) => e.target.value && onSelect(e.target.value)}
-          className="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
-        >
-          {filtered.length === 0 ? (
-            <option value="">Nenhuma variável</option>
-          ) : (
-            filtered.map((v) => (
-              <option key={v.name} value={v.name}>
-                {v.inModel ? "● " : "○ "}
-                {v.name}
-              </option>
-            ))
+          {open && (
+            <ul
+              id="variable-combobox-list"
+              role="listbox"
+              className="absolute z-40 mt-1 max-h-64 w-full overflow-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg"
+            >
+              {filtered.length === 0 ? (
+                <li className="px-3 py-2 text-xs text-slate-400">Nenhuma variável</li>
+              ) : (
+                filtered.map((v) => {
+                  const active = v.name === selected;
+                  return (
+                    <li key={v.name} role="option" aria-selected={active}>
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => pick(v.name)}
+                        className={`flex w-full items-center px-3 py-1.5 text-left text-xs transition ${
+                          active ? "bg-indigo-50" : "hover:bg-slate-50"
+                        } ${
+                          v.inModel
+                            ? "font-semibold text-emerald-700"
+                            : "font-normal text-slate-700"
+                        }`}
+                      >
+                        {v.name}
+                      </button>
+                    </li>
+                  );
+                })
+              )}
+            </ul>
           )}
-        </select>
+        </div>
 
         <div className="flex items-center gap-1">
           <button
@@ -130,15 +233,13 @@ export function VariableSelector({ variables, selected, onSelect }: VariableSele
           </button>
         </div>
 
-        {selected && (
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700">
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${sigDot(
-                variables.find((v) => v.name === selected)?.significance ?? null,
-                Boolean(variables.find((v) => v.name === selected)?.inModel)
-              )}`}
-            />
-            {variables.find((v) => v.name === selected)?.inModel ? "No modelo" : "Candidata"}
+        {selectedOpt && (
+          <span
+            className={`text-[11px] font-medium ${
+              selectedOpt.inModel ? "text-emerald-700" : "text-slate-500"
+            }`}
+          >
+            {selectedOpt.inModel ? "No modelo" : "Candidata"}
           </span>
         )}
       </div>

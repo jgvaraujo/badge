@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { BarChart3, Database, Layers, Settings2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { BarChart3, Database, Layers, Menu, Settings2, X } from "lucide-react";
 import { api } from "./api";
 import { DataStudio } from "./pages/DataStudio";
 import { GLMStudio } from "./pages/GLMStudio";
@@ -35,14 +35,27 @@ function readRouteModule(): ActiveModule {
   return "data";
 }
 
+const NAV_ITEMS: {
+  id: ActiveModule;
+  label: string;
+  icon: typeof Database;
+}[] = [
+  { id: "data", label: "Data Studio", icon: Database },
+  { id: "modeling", label: "GLM Studio", icon: BarChart3 },
+  { id: "settings", label: "Configurações", icon: Settings2 },
+];
+
 export function App() {
   const [module, setModule] = useState<ActiveModule>(readRouteModule);
   const [datasets, setDatasets] = useState<DatasetRecord[]>([]);
   const [activeDatasetId, setActiveDatasetId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const navigate = (next: ActiveModule) => {
     setModule(next);
+    setMenuOpen(false);
     const targetPath =
       next === "modeling" ? "/modeling" : next === "settings" ? "/settings" : "/data";
     if (window.location.pathname !== targetPath) {
@@ -55,6 +68,24 @@ export function App() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
 
   const refreshDatasets = useCallback(async (selectId?: string) => {
     const list = await api.listDatasets();
@@ -83,75 +114,83 @@ export function App() {
     refreshSettings().catch(() => {});
   }, [refreshDatasets, refreshSettings]);
 
-  // Reload settings when leaving Settings page so other modules pick up changes
   useEffect(() => {
     if (module !== "settings") {
       refreshSettings().catch(() => {});
     }
   }, [module, refreshSettings]);
 
+  const activeNav = NAV_ITEMS.find((n) => n.id === module);
+
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-4 px-5 py-3">
+        <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-4 px-5 py-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
-              <Layers className="h-5 w-5" />
+            <div ref={menuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 shadow-xs transition hover:bg-slate-50"
+                aria-label="Abrir menu"
+                aria-expanded={menuOpen}
+              >
+                {menuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+              </button>
+              {menuOpen && (
+                <div className="absolute top-full left-0 z-50 mt-2 w-56 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+                  {NAV_ITEMS.map((item) => {
+                    const Icon = item.icon;
+                    const active = module === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => navigate(item.id)}
+                        className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-xs font-semibold transition ${
+                          active
+                            ? "bg-indigo-50 text-indigo-700"
+                            : "text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" />
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-extrabold tracking-tight text-slate-900">badge</span>
-                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600">
-                  MVP v0.1
-                </span>
+
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
+                <Layers className="h-5 w-5" />
               </div>
-              <p className="text-[11px] text-slate-500">
-                Polars Data Studio &amp; glum Actuarial GLM Workbench
-              </p>
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-base font-extrabold tracking-tight text-slate-900">
+                    badge
+                  </span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600">
+                    MVP v0.1
+                  </span>
+                  {activeNav && (
+                    <span className="hidden text-[11px] font-medium text-slate-400 sm:inline">
+                      · {activeNav.label}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Polars Data Studio &amp; glum Actuarial GLM Workbench
+                </p>
+              </div>
             </div>
           </div>
 
-          <nav className="inline-flex rounded-xl bg-slate-100 p-1">
-            <button
-              type="button"
-              onClick={() => navigate("data")}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-                module === "data"
-                  ? "bg-white text-indigo-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              <Database className="h-4 w-4" />
-              <span>Data Studio</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate("modeling")}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-                module === "modeling"
-                  ? "bg-white text-indigo-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              <BarChart3 className="h-4 w-4" />
-              <span>GLM Studio</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate("settings")}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-                module === "settings"
-                  ? "bg-white text-indigo-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              <Settings2 className="h-4 w-4" />
-              <span>Configurações</span>
-            </button>
-          </nav>
-
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-slate-500">Dataset ativo:</span>
+            <span className="hidden text-xs font-medium text-slate-500 sm:inline">
+              Dataset ativo:
+            </span>
             <select
               value={activeDatasetId ?? ""}
               onChange={(e) => setActiveDatasetId(e.target.value || null)}

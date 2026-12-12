@@ -93,7 +93,6 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
   const [diagnostic, setDiagnostic] = useState<OneWayDiagnosticResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [showOneWayTable, setShowOneWayTable] = useState(cfg.show_one_way_table);
-  const [showBetaTable, setShowBetaTable] = useState(cfg.show_beta_table);
 
   const canBeLinearMap = useMemo(() => {
     const map: Record<string, boolean> = {};
@@ -181,7 +180,6 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
         setRobustSe(cfg.default_robust_se);
         setAlpha(cfg.default_alpha);
         setShowOneWayTable(cfg.show_one_way_table);
-        setShowBetaTable(cfg.show_beta_table);
 
         const initialTerms: Record<string, TermSpec> = {};
         for (const col of cols) {
@@ -1093,9 +1091,7 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
               allParameters={activeModelDetail.parameter_table}
               settings={cfg}
               showOneWay={showOneWayTable}
-              showBetas={showBetaTable}
               onToggleOneWay={() => setShowOneWayTable((v) => !v)}
-              onToggleBetas={() => setShowBetaTable((v) => !v)}
             />
           </>
         )}
