@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -10,9 +10,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
-import { EmblemChart } from "../components/EmblemChart";
 import { FactorTable } from "../components/FactorTable";
+import { OneWayChart } from "../components/OneWayChart";
+import { VariableSelector, type VariableOption } from "../components/VariableSelector";
 import type {
+  AppSettings,
   ColumnLevelsResponse,
   DatasetDetail,
   DisplayBandingSpec,
@@ -24,45 +26,120 @@ import type {
   OneWayDiagnosticResponse,
   TermSpec,
   TermType,
+  TransformKind,
+  TransformSpec,
   ValidationIssue,
 } from "../types";
 
 interface GLMStudioProps {
   activeDatasetId: string | null;
   onGoToData: () => void;
+  settings: AppSettings;
 }
 
-export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
+const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
+  significance_criterion: "pvalue",
+  p_insignificant: 0.1,
+  p_borderline: 0.05,
+  se_pct_high: 50,
+  se_pct_medium: 25,
+  default_family: "poisson",
+  default_link: "auto",
+  default_standardize_numeric: true,
+  default_robust_se: false,
+  default_alpha: 0,
+  default_banding_strategy: "exposure_quantile",
+  default_n_bins: 10,
+  confidence_level: 0.95,
+  show_one_way_table: true,
+  show_beta_table: true,
+  sample_n_rows: 15000,
+};
+
+function defaultTransform(): TransformSpec {
+  return { kind: "none", degree: 2, expression: null };
+}
+
+export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioProps) {
+  const cfg = settings ?? DEFAULT_SETTINGS_FALLBACK;
   const [datasetDetail, setDatasetDetail] = useState<DatasetDetail | null>(null);
   const [models, setModels] = useState<ModelRecord[]>([]);
   const [activeModelDetail, setActiveModelDetail] = useState<ModelDetailResponse | null>(null);
 
-  // Builder state
   const [modelName, setModelName] = useState("Poisson Freq v1");
-  const [family, setFamily] = useState<FamilyType>("poisson");
-  const [link, setLink] = useState<LinkType>("auto");
-  const [tweediePower, setTweediePower] = useState<number>(1.5);
-  const [target, setTarget] = useState<string>("");
-  const [exposure, setExposure] = useState<string>("");
-  const [weight, setWeight] = useState<string>("");
+  const [family, setFamily] = useState<FamilyType>(cfg.default_family);
+  const [link, setLink] = useState<LinkType>(cfg.default_link);
+  const [tweediePower, setTweediePower] = useState(1.5);
+  const [target, setTarget] = useState("");
+  const [exposure, setExposure] = useState("");
+  const [weight, setWeight] = useState("");
   const [selectedTerms, setSelectedTerms] = useState<Record<string, TermSpec>>({});
   const [levelsCache, setLevelsCache] = useState<Record<string, ColumnLevelsResponse>>({});
-  const [standardizeNumeric, setStandardizeNumeric] = useState(true);
-  const [robustSe, setRobustSe] = useState(false);
-  const [alpha, setAlpha] = useState<number>(0);
+  const [standardizeNumeric, setStandardizeNumeric] = useState(cfg.default_standardize_numeric);
+  const [robustSe, setRobustSe] = useState(cfg.default_robust_se);
+  const [alpha, setAlpha] = useState(cfg.default_alpha);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showBuilder, setShowBuilder] = useState(true);
 
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
+  const [validationBanner, setValidationBanner] = useState<string | null>(null);
+  const [validationBannerTone, setValidationBannerTone] = useState<"ok" | "warn" | "error" | null>(
+    null
+  );
   const [fitting, setFitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Diagnostic chart state
   const [selectedVar, setSelectedVar] = useState<string | null>(null);
   const [diagnostic, setDiagnostic] = useState<OneWayDiagnosticResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
+  const [showOneWayTable, setShowOneWayTable] = useState(cfg.show_one_way_table);
+  const [showBetaTable, setShowBetaTable] = useState(cfg.show_beta_table);
 
-  // Load dataset schema & saved models when dataset changes
+  const canBeLinearMap = useMemo(() => {
+    const map: Record<string, boolean> = {};
+    for (const c of datasetDetail?.schema.columns ?? []) {
+      map[c.name] = Boolean(c.can_be_linear);
+    }
+    // Prefer profile if available (always up to date)
+    for (const p of datasetDetail?.profiles ?? []) {
+      map[p.name] = Boolean(p.can_be_linear);
+    }
+    return map;
+  }, [datasetDetail]);
+
+  const pickPreservedVar = useCallback(
+    (
+      preferred: string | null,
+      detail: ModelDetailResponse,
+      ds: DatasetDetail | null
+    ): string | null => {
+      const m = detail.model;
+      const blocked = new Set([m.target, m.exposure, m.weight].filter(Boolean) as string[]);
+      const available = (ds?.schema.columns ?? [])
+        .filter((c) => c.role !== "ignored" && !blocked.has(c.name))
+        .map((c) => c.name);
+      if (preferred && available.includes(preferred)) return preferred;
+      return m.spec.terms[0]?.column ?? available[0] ?? null;
+    },
+    []
+  );
+
+  const loadModel = useCallback(
+    async (modelId: string, preserveVar?: string | null) => {
+      setError(null);
+      try {
+        const detail = await api.getModel(modelId);
+        setActiveModelDetail(detail);
+        setSelectedVar((prev) =>
+          pickPreservedVar(preserveVar !== undefined ? preserveVar : prev, detail, datasetDetail)
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [datasetDetail, pickPreservedVar]
+  );
+
   useEffect(() => {
     if (!activeDatasetId) {
       setDatasetDetail(null);
@@ -75,6 +152,9 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
     let cancelled = false;
     setError(null);
     setLevelsCache({});
+    setValidationBanner(null);
+    setValidationBannerTone(null);
+    setValidationIssues([]);
 
     Promise.all([api.getDataset(activeDatasetId), api.listModels(activeDatasetId)])
       .then(([ds, savedModels]) => {
@@ -95,24 +175,42 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
         setExposure(defaultExp);
         setWeight(defaultW);
         setModelName(`GLM ${savedModels.length + 1}`);
+        setFamily(cfg.default_family);
+        setLink(cfg.default_link);
+        setStandardizeNumeric(cfg.default_standardize_numeric);
+        setRobustSe(cfg.default_robust_se);
+        setAlpha(cfg.default_alpha);
+        setShowOneWayTable(cfg.show_one_way_table);
+        setShowBetaTable(cfg.show_beta_table);
 
-        // Pre-select all feature columns (except ignored)
         const initialTerms: Record<string, TermSpec> = {};
         for (const col of cols) {
           if (col.role === "feature") {
+            const canLinear = Boolean(col.can_be_linear);
             const termType: TermType =
               col.semantic_type === "categorical"
                 ? "categorical"
                 : col.semantic_type === "ordinal"
                   ? "ordinal"
-                  : "linear";
-            initialTerms[col.name] = { column: col.name, term_type: termType, base_level: null };
+                  : canLinear
+                    ? "linear"
+                    : "categorical";
+            initialTerms[col.name] = {
+              column: col.name,
+              term_type: termType,
+              base_level: null,
+              transform: defaultTransform(),
+            };
           }
         }
         setSelectedTerms(initialTerms);
 
         if (savedModels.length > 0) {
-          loadModel(savedModels[0].id);
+          api.getModel(savedModels[0].id).then((detail) => {
+            if (cancelled) return;
+            setActiveModelDetail(detail);
+            setSelectedVar((prev) => pickPreservedVar(prev, detail, ds));
+          });
         } else {
           setActiveModelDetail(null);
           setDiagnostic(null);
@@ -126,25 +224,8 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeDatasetId]);
+  }, [activeDatasetId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const loadModel = async (modelId: string) => {
-    setError(null);
-    try {
-      const detail = await api.getModel(modelId);
-      setActiveModelDetail(detail);
-      const firstTerm = detail.model.spec.terms[0]?.column ?? null;
-      const fallbackCol =
-        firstTerm ??
-        datasetDetail?.schema.columns.find((c) => c.role === "feature")?.name ??
-        null;
-      setSelectedVar(fallbackCol);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  // Load One-Way diagnostic whenever active model or selected variable changes
   useEffect(() => {
     if (!activeModelDetail || !selectedVar) {
       setDiagnostic(null);
@@ -188,11 +269,22 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
     );
   }, [datasetDetail, target, exposure, weight]);
 
+  const clearValidationFeedback = () => {
+    setValidationBanner(null);
+    setValidationBannerTone(null);
+  };
+
   const buildSpec = (): ModelSpec | null => {
     if (!activeDatasetId || !target) return null;
-    const terms = Object.values(selectedTerms).filter(
-      (t) => t.column !== target && t.column !== exposure && t.column !== weight
-    );
+    const terms = Object.values(selectedTerms)
+      .filter((t) => t.column !== target && t.column !== exposure && t.column !== weight)
+      .map((t) => ({
+        ...t,
+        transform:
+          t.term_type === "linear" && t.transform && t.transform.kind !== "none"
+            ? t.transform
+            : null,
+      }));
     return {
       dataset_id: activeDatasetId,
       name: modelName.trim() || `GLM ${models.length + 1}`,
@@ -218,6 +310,24 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
     try {
       const issues = await api.validateModel(spec);
       setValidationIssues(issues);
+      const nErr = issues.filter((i) => i.severity === "error").length;
+      const nWarn = issues.filter((i) => i.severity === "warning").length;
+      if (nErr === 0 && nWarn === 0) {
+        setValidationBannerTone("ok");
+        setValidationBanner(
+          "Validação concluída: nenhum erro ou alerta. O modelo está pronto para treinar."
+        );
+      } else if (nErr > 0) {
+        setValidationBannerTone("error");
+        setValidationBanner(
+          `Validação encontrou ${nErr} erro(s) bloqueante(s)${nWarn ? ` e ${nWarn} alerta(s)` : ""}. Corrija antes de treinar.`
+        );
+      } else {
+        setValidationBannerTone("warn");
+        setValidationBanner(
+          `Validação OK para treino, com ${nWarn} alerta(s) (níveis finos, nulos, etc.). Revise abaixo.`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -232,16 +342,20 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
       const issues = await api.validateModel(spec);
       setValidationIssues(issues);
       if (issues.some((i) => i.severity === "error")) {
+        setValidationBannerTone("error");
+        setValidationBanner("Treino bloqueado: há erros de validação. Corrija os itens abaixo.");
         setFitting(false);
         return;
       }
+      const preserved = selectedVar;
       const res = await api.fitModel(spec);
       setActiveModelDetail(res);
       const updatedList = await api.listModels(activeDatasetId!);
       setModels(updatedList);
       setModelName(`GLM ${updatedList.length + 1}`);
-      const firstTerm = res.model.spec.terms[0]?.column ?? candidateFeatures[0]?.name ?? null;
-      setSelectedVar(firstTerm);
+      setSelectedVar(pickPreservedVar(preserved, res, datasetDetail));
+      setValidationBannerTone("ok");
+      setValidationBanner("Modelo treinado e salvo com sucesso.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -256,7 +370,7 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
       setModels(updated);
       if (activeModelDetail?.model.id === id) {
         if (updated.length > 0) {
-          await loadModel(updated[0].id);
+          await loadModel(updated[0].id, selectedVar);
         } else {
           setActiveModelDetail(null);
           setDiagnostic(null);
@@ -267,7 +381,8 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
     }
   };
 
-  const toggleTerm = (colName: string, semanticType: string) => {
+  const toggleTerm = (colName: string, semanticType: string, canLinear: boolean) => {
+    clearValidationFeedback();
     setSelectedTerms((prev) => {
       const next = { ...prev };
       if (next[colName]) {
@@ -278,8 +393,15 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
             ? "categorical"
             : semanticType === "ordinal"
               ? "ordinal"
-              : "linear";
-        next[colName] = { column: colName, term_type: termType, base_level: null };
+              : canLinear
+                ? "linear"
+                : "categorical";
+        next[colName] = {
+          column: colName,
+          term_type: termType,
+          base_level: null,
+          transform: defaultTransform(),
+        };
       }
       return next;
     });
@@ -295,33 +417,59 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
     }
   };
 
-  const modeledColumnSet = useMemo(() => {
-    return new Set(activeModelDetail?.model.spec.terms.map((t) => t.column) ?? []);
-  }, [activeModelDetail]);
+  const modeledColumnSet = useMemo(
+    () => new Set(activeModelDetail?.model.spec.terms.map((t) => t.column) ?? []),
+    [activeModelDetail]
+  );
 
-  const inspectableColumns = useMemo(() => {
+  const variableOptions: VariableOption[] = useMemo(() => {
     if (!datasetDetail || !activeModelDetail) return [];
     const m = activeModelDetail.model;
-    return datasetDetail.schema.columns.filter(
-      (c) =>
-        c.role !== "ignored" &&
-        c.name !== m.target &&
-        c.name !== m.exposure &&
-        c.name !== m.weight
-    );
-  }, [datasetDetail, activeModelDetail]);
+    const blocked = new Set([m.target, m.exposure, m.weight].filter(Boolean) as string[]);
+    const paramByTerm = new Map<string, { p: number | null; se_pct: number | null }[]>();
+    for (const row of activeModelDetail.parameter_table) {
+      if (row.term_type === "intercept" || row.is_base) continue;
+      const list = paramByTerm.get(row.term) ?? [];
+      list.push({ p: row.p_value, se_pct: row.se_pct });
+      paramByTerm.set(row.term, list);
+    }
+
+    return datasetDetail.schema.columns
+      .filter((c) => c.role !== "ignored" && !blocked.has(c.name))
+      .map((c) => {
+        const inModel = modeledColumnSet.has(c.name);
+        let significance: VariableOption["significance"] = null;
+        if (inModel) {
+          const rows = paramByTerm.get(c.name) ?? [];
+          const worst = rows.reduce<"ok" | "borderline" | "insignificant" | null>((acc, r) => {
+            let s: "ok" | "borderline" | "insignificant" = "ok";
+            if (cfg.significance_criterion !== "se_pct" && r.p !== null) {
+              if (r.p >= cfg.p_insignificant) s = "insignificant";
+              else if (r.p >= cfg.p_borderline) s = "borderline";
+            }
+            if (cfg.significance_criterion !== "pvalue" && r.se_pct !== null) {
+              if (r.se_pct > cfg.se_pct_high) s = "insignificant";
+              else if (r.se_pct > cfg.se_pct_medium && s === "ok") s = "borderline";
+            }
+            if (acc === "insignificant" || s === "insignificant") return "insignificant";
+            if (acc === "borderline" || s === "borderline") return "borderline";
+            return "ok";
+          }, null);
+          significance = worst;
+        }
+        return { name: c.name, inModel, significance };
+      });
+  }, [datasetDetail, activeModelDetail, modeledColumnSet, cfg]);
 
   if (!activeDatasetId || !datasetDetail) {
     return (
       <div className="mx-auto max-w-2xl p-10">
         <div className="flex flex-col items-center rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center">
           <BarChart3 className="h-10 w-10 text-slate-300" />
-          <h2 className="mt-3 text-base font-semibold text-slate-900">
-            Nenhum dataset selecionado
-          </h2>
+          <h2 className="mt-3 text-base font-semibold text-slate-900">Nenhum dataset selecionado</h2>
           <p className="mt-1 text-xs text-slate-500">
-            Primeiro carregue ou importe um dataset no Data Studio (Radar) para configurar os tipos
-            das variáveis e começar a modelagem no GLM Studio.
+            Primeiro carregue ou importe um dataset no Data Studio para tipar as variáveis e começar a
+            modelagem no GLM Studio.
           </p>
           <button
             type="button"
@@ -339,9 +487,7 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
 
   return (
     <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-5 p-5 lg:grid-cols-12">
-      {/* Left Rail: Saved Models + Model Builder */}
       <aside className="space-y-4 lg:col-span-4 xl:col-span-3">
-        {/* Saved Models List */}
         <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs">
           <div className="mb-2.5 flex items-center justify-between">
             <div className="flex items-center gap-1.5">
@@ -359,7 +505,6 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
               {showBuilder ? "Ocultar Builder" : "Novo GLM"}
             </button>
           </div>
-
           <div className="max-h-48 space-y-1.5 overflow-y-auto">
             {models.length === 0 ? (
               <p className="rounded-lg border border-dashed border-slate-200 p-3 text-center text-xs text-slate-400">
@@ -379,7 +524,7 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                   >
                     <button
                       type="button"
-                      onClick={() => loadModel(m.id)}
+                      onClick={() => loadModel(m.id, selectedVar)}
                       className="min-w-0 flex-1 text-left"
                     >
                       <div className="truncate text-xs font-semibold text-slate-900">{m.name}</div>
@@ -406,7 +551,6 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
           </div>
         </div>
 
-        {/* Model Builder Panel */}
         {showBuilder && (
           <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="flex items-center justify-between border-b border-slate-100 pb-2">
@@ -423,7 +567,10 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
               <input
                 type="text"
                 value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
+                onChange={(e) => {
+                  setModelName(e.target.value);
+                  clearValidationFeedback();
+                }}
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -433,7 +580,10 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                 <label className="mb-1 block text-[11px] font-semibold text-slate-600">Família</label>
                 <select
                   value={family}
-                  onChange={(e) => setFamily(e.target.value as FamilyType)}
+                  onChange={(e) => {
+                    setFamily(e.target.value as FamilyType);
+                    clearValidationFeedback();
+                  }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
                 >
                   <option value="poisson">Poisson (Frequência)</option>
@@ -447,10 +597,13 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                 <label className="mb-1 block text-[11px] font-semibold text-slate-600">Link</label>
                 <select
                   value={link}
-                  onChange={(e) => setLink(e.target.value as LinkType)}
+                  onChange={(e) => {
+                    setLink(e.target.value as LinkType);
+                    clearValidationFeedback();
+                  }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
                 >
-                  <option value="auto">Auto (Canônico/Log)</option>
+                  <option value="auto">Auto</option>
                   <option value="log">Log</option>
                   <option value="identity">Identity</option>
                   <option value="logit">Logit</option>
@@ -481,7 +634,10 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                 <label className="mb-1 block text-[11px] font-semibold text-slate-600">Target (Y)</label>
                 <select
                   value={target}
-                  onChange={(e) => setTarget(e.target.value)}
+                  onChange={(e) => {
+                    setTarget(e.target.value);
+                    clearValidationFeedback();
+                  }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
                 >
                   {datasetDetail.schema.columns.map((c) => (
@@ -497,7 +653,10 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                 </label>
                 <select
                   value={exposure}
-                  onChange={(e) => setExposure(e.target.value)}
+                  onChange={(e) => {
+                    setExposure(e.target.value);
+                    clearValidationFeedback();
+                  }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
                 >
                   <option value="">(Nenhuma)</option>
@@ -512,7 +671,6 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
               </div>
             </div>
 
-            {/* Predictors list */}
             <div>
               <div className="mb-1.5 flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-slate-600">
@@ -521,17 +679,35 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                 <button
                   type="button"
                   onClick={handleValidate}
+                  title="Verifica se target, exposição e preditores estão prontos para o ajuste (domínio, nulos, linearidade, transformações)."
                   className="text-[11px] font-medium text-indigo-600 hover:underline"
                 >
                   Validar dados
                 </button>
               </div>
-              <div className="max-h-60 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/70 p-2">
+
+              {validationBanner && (
+                <div
+                  className={`mb-2 rounded-lg px-2.5 py-2 text-[11px] ${
+                    validationBannerTone === "ok"
+                      ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200"
+                      : validationBannerTone === "error"
+                        ? "bg-red-50 text-red-700 ring-1 ring-red-200"
+                        : "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
+                  }`}
+                >
+                  {validationBanner}
+                </div>
+              )}
+
+              <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/70 p-2">
                 {candidateFeatures.map((col) => {
                   const activeTerm = selectedTerms[col.name];
+                  const canLinear = Boolean(canBeLinearMap[col.name]);
                   const isCat =
                     activeTerm &&
                     (activeTerm.term_type === "categorical" || activeTerm.term_type === "ordinal");
+                  const isLinear = activeTerm?.term_type === "linear";
                   const lvlData = levelsCache[col.name];
                   return (
                     <div
@@ -543,7 +719,9 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                           <input
                             type="checkbox"
                             checked={Boolean(activeTerm)}
-                            onChange={() => toggleTerm(col.name, col.semantic_type)}
+                            onChange={() =>
+                              toggleTerm(col.name, col.semantic_type, canLinear)
+                            }
                             className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                           />
                           <span className="truncate font-medium text-slate-800">{col.name}</span>
@@ -551,20 +729,27 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                         {activeTerm ? (
                           <select
                             value={activeTerm.term_type}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              clearValidationFeedback();
+                              const nextType = e.target.value as TermType;
+                              if (nextType === "linear" && !canLinear) return;
                               setSelectedTerms((prev) => ({
                                 ...prev,
                                 [col.name]: {
                                   ...prev[col.name],
-                                  term_type: e.target.value as TermType,
+                                  term_type: nextType,
+                                  transform:
+                                    nextType === "linear"
+                                      ? prev[col.name].transform ?? defaultTransform()
+                                      : defaultTransform(),
                                 },
-                              }))
-                            }
+                              }));
+                            }}
                             className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
                           >
                             <option value="categorical">Categ.</option>
                             <option value="ordinal">Ordinal</option>
-                            <option value="linear">Linear</option>
+                            {canLinear && <option value="linear">Linear</option>}
                           </select>
                         ) : (
                           <span className="text-[10px] text-slate-400">{col.semantic_type}</span>
@@ -597,13 +782,92 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                           </select>
                         </div>
                       )}
+
+                      {isLinear && (
+                        <div className="mt-1.5 space-y-1 pl-5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] text-slate-500">Transformação:</span>
+                            <select
+                              value={activeTerm.transform?.kind ?? "none"}
+                              onChange={(e) => {
+                                clearValidationFeedback();
+                                const kind = e.target.value as TransformKind;
+                                setSelectedTerms((prev) => ({
+                                  ...prev,
+                                  [col.name]: {
+                                    ...prev[col.name],
+                                    transform: {
+                                      kind,
+                                      degree: kind === "poly" ? prev[col.name].transform?.degree ?? 2 : 2,
+                                      expression:
+                                        kind === "manual"
+                                          ? prev[col.name].transform?.expression ?? "log(x)"
+                                          : null,
+                                    },
+                                  },
+                                }));
+                              }}
+                              className="max-w-[150px] rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-700"
+                            >
+                              <option value="none">Nenhuma</option>
+                              <option value="log">log(x)</option>
+                              <option value="log1p">log1p(x)</option>
+                              <option value="sqrt">sqrt(x)</option>
+                              <option value="poly">Polinômio</option>
+                              <option value="manual">Manual</option>
+                            </select>
+                          </div>
+                          {activeTerm.transform?.kind === "poly" && (
+                            <select
+                              value={activeTerm.transform.degree ?? 2}
+                              onChange={(e) =>
+                                setSelectedTerms((prev) => ({
+                                  ...prev,
+                                  [col.name]: {
+                                    ...prev[col.name],
+                                    transform: {
+                                      ...(prev[col.name].transform ?? defaultTransform()),
+                                      kind: "poly",
+                                      degree: Number(e.target.value),
+                                    },
+                                  },
+                                }))
+                              }
+                              className="w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px]"
+                            >
+                              <option value={2}>Grau 2</option>
+                              <option value={3}>Grau 3</option>
+                            </select>
+                          )}
+                          {activeTerm.transform?.kind === "manual" && (
+                            <input
+                              type="text"
+                              value={activeTerm.transform.expression ?? ""}
+                              onChange={(e) =>
+                                setSelectedTerms((prev) => ({
+                                  ...prev,
+                                  [col.name]: {
+                                    ...prev[col.name],
+                                    transform: {
+                                      kind: "manual",
+                                      degree: 2,
+                                      expression: e.target.value,
+                                    },
+                                  },
+                                }))
+                              }
+                              placeholder="ex: log(x+1) ou x**2"
+                              className="w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-mono"
+                            />
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
             </div>
 
-            {/* Advanced toggles */}
             <div>
               <button
                 type="button"
@@ -654,7 +918,7 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                   </div>
                   <div>
                     <label className="mb-0.5 block text-[11px] text-slate-600">
-                      Regularização L2 (alpha, 0 = GLM clássico)
+                      Regularização L2 (alpha)
                     </label>
                     <input
                       type="number"
@@ -669,7 +933,6 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
               )}
             </div>
 
-            {/* Validation Issues */}
             {validationIssues.length > 0 && (
               <div className="space-y-1.5">
                 {validationIssues.map((iss, idx) => (
@@ -701,7 +964,6 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
         )}
       </aside>
 
-      {/* Main Right Workspace: Emblem Diagnostics */}
       <section className="space-y-4 lg:col-span-8 xl:col-span-9">
         {error && (
           <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700">
@@ -712,18 +974,15 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
         {!activeModelDetail ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white py-24 text-center">
             <BarChart3 className="h-11 w-11 text-slate-300" />
-            <h3 className="mt-3 text-base font-semibold text-slate-800">
-              GLM Studio (estilo WTW Emblem)
-            </h3>
+            <h3 className="mt-3 text-base font-semibold text-slate-800">GLM Studio</h3>
             <p className="mt-1 max-w-md text-xs text-slate-500">
-              Configure a família (Poisson, Gamma, Tweedie, Binomial ou Gaussian), escolha as
-              variáveis à esquerda e clique em <strong>Treinar e Salvar GLM</strong> para inspecionar
-              gráficos One-Way (Observado, Estimado, Efeito ± 2 SE e Exposição) e a Beta Page.
+              Configure a família, escolha as variáveis à esquerda e clique em{" "}
+              <strong>Treinar e Salvar GLM</strong> para inspecionar gráficos One-Way e a tabela de
+              Betas.
             </p>
           </div>
         ) : (
           <>
-            {/* Active Model Header + KPI Strip */}
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
@@ -737,7 +996,8 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
                     {metrics?.converged && (
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                         <CheckCircle2 className="h-3.5 w-3.5" />
-                        Convergiu ({metrics.n_iter} iter · {activeModelDetail.model.fit_time_ms.toFixed(0)}ms)
+                        Convergiu ({metrics.n_iter} iter ·{" "}
+                        {activeModelDetail.model.fit_time_ms.toFixed(0)}ms)
                       </span>
                     )}
                   </div>
@@ -813,58 +1073,29 @@ export function GLMStudio({ activeDatasetId, onGoToData }: GLMStudioProps) {
               )}
             </div>
 
-            {/* Variable Selector Pills (Modeled vs Candidate/Unmodeled) */}
-            <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-xs">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-700">
-                  Inspecionar Variável no Gráfico One-Way
-                </span>
-                <span className="text-[11px] text-slate-400">
-                  Verde = no modelo · Cinza = candidata (verifica sinal residual)
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {inspectableColumns.map((col) => {
-                  const inModel = modeledColumnSet.has(col.name);
-                  const active = selectedVar === col.name;
-                  return (
-                    <button
-                      key={col.name}
-                      type="button"
-                      onClick={() => setSelectedVar(col.name)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                        active
-                          ? "bg-slate-900 text-white shadow-xs"
-                          : inModel
-                            ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-100"
-                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          active ? "bg-emerald-400" : inModel ? "bg-emerald-500" : "bg-slate-400"
-                        }`}
-                      />
-                      {col.name}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <VariableSelector
+              variables={variableOptions}
+              selected={selectedVar}
+              onSelect={setSelectedVar}
+            />
 
-            {/* Emblem One-Way Diagnostic Chart */}
             {diagnostic && (
-              <EmblemChart
+              <OneWayChart
                 diagnostic={diagnostic}
                 loading={diagLoading}
                 onBandingChange={handleBandingChange}
+                confidenceLevel={cfg.confidence_level}
               />
             )}
 
-            {/* Factor Table + Full Beta Page */}
             <FactorTable
               diagnostic={diagnostic}
               allParameters={activeModelDetail.parameter_table}
+              settings={cfg}
+              showOneWay={showOneWayTable}
+              showBetas={showBetaTable}
+              onToggleOneWay={() => setShowOneWayTable((v) => !v)}
+              onToggleBetas={() => setShowBetaTable((v) => !v)}
             />
           </>
         )}

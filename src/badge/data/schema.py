@@ -1,4 +1,4 @@
-"""Pydantic schemas for Radar-like dataset metadata and display-only banding."""
+"""Pydantic schemas for dataset metadata and display-only banding."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ class ColumnSchema(BaseModel):
     ordinal_order: list[str] | None = None
     display_banding: DisplayBandingSpec | None = None
     description: str = ""
+    can_be_linear: bool = False
 
 
 class ColumnProfile(BaseModel):
@@ -60,10 +61,11 @@ class ColumnProfile(BaseModel):
     max_value: float | str | None = None
     std_value: float | None = None
     top_values: list[dict[str, str | int | float]] = Field(default_factory=list)
+    can_be_linear: bool = False
 
 
 class DatasetSchema(BaseModel):
-    """Full Radar-style schema associated with an immutable raw Parquet dataset."""
+    """Full schema associated with an immutable raw Parquet dataset."""
 
     dataset_id: str
     name: str

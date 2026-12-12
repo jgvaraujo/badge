@@ -1,6 +1,6 @@
 # badge
 
-Actuarial **Data Studio** (WTW Radar-inspired) and **GLM Studio** (WTW Emblem-inspired) as a self-contained Python web application built on **Polars**, **glum**, **FastAPI**, and **React + Plotly.js**.
+Actuarial **Data Studio** and **GLM Studio** as a self-contained Python web application built on **Polars**, **glum**, **FastAPI**, and **React + Plotly.js**.
 
 ## Quickstart
 

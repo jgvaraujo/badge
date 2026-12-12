@@ -52,7 +52,7 @@ class ModelRecord(BaseModel):
 
 
 class WorkspaceStore:
-    """Manages immutable datasets, Radar-like schemas, and saved GLM models on disk."""
+    """Manages immutable datasets, schemas, and saved GLM models on disk."""
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root).expanduser().resolve()

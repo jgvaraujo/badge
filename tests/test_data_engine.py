@@ -82,3 +82,24 @@ def test_profile_dataset_lazy() -> None:
     assert age_prof.n_rows == 500
     assert age_prof.n_null == 0
     assert age_prof.min_value is not None and age_prof.min_value >= 18
+
+
+def test_can_be_linear_flags_numeric_and_convertible_columns() -> None:
+    df = pl.DataFrame(
+        {
+            "age": [18, 25, 40],
+            "score_txt": ["1.5", "2.0", "3.5"],  # convertible text
+            "region": ["N", "S", "E"],  # non-numeric
+            "bm_num": [1, 2, 3],  # ordinal-like integer
+        }
+    )
+    schema = infer_schema(df, dataset_id="lin", name="Linear Check")
+    cols = schema.columns_by_name()
+    assert cols["age"].can_be_linear is True
+    assert cols["score_txt"].can_be_linear is True
+    assert cols["region"].can_be_linear is False
+    assert cols["bm_num"].can_be_linear is True
+
+    profiles = {p.name: p for p in profile_dataset(df.lazy())}
+    assert profiles["score_txt"].can_be_linear is True
+    assert profiles["region"].can_be_linear is False

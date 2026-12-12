@@ -54,6 +54,20 @@ def _natural_sort_key(value: str) -> list[int | str]:
     return [int(p) if p.isdigit() else p.lower() for p in parts]
 
 
+def column_can_be_linear(series: pl.Series) -> bool:
+    """True when every non-null value casts cleanly to Float64 (no new nulls introduced)."""
+    dtype = series.dtype
+    if dtype in _INTEGER_DTYPES or dtype in _FLOAT_DTYPES:
+        return True
+    if dtype == pl.Boolean:
+        return True
+    non_null = series.drop_nulls()
+    if non_null.len() == 0:
+        return False
+    casted = non_null.cast(pl.Float64, strict=False)
+    return int(casted.null_count()) == 0
+
+
 def _guess_role(col_name: str, semantic_type: SemanticType, n_unique: int, n_rows: int) -> ColumnRole:
     lower = col_name.lower().strip()
     if lower in {"id", "policy_id", "row_id", "record_id"} or (
@@ -77,7 +91,7 @@ def _guess_role(col_name: str, semantic_type: SemanticType, n_unique: int, n_row
 
 
 def infer_schema(df: pl.DataFrame, dataset_id: str, name: str) -> DatasetSchema:
-    """Infer Radar-like semantic types, roles, and display banding defaults."""
+    """Infer semantic types, roles, and display banding defaults."""
     columns: list[ColumnSchema] = []
     n_rows = df.height
 
@@ -114,6 +128,9 @@ def infer_schema(df: pl.DataFrame, dataset_id: str, name: str) -> DatasetSchema:
                 semantic_type = "categorical"
 
         role = _guess_role(col_name, semantic_type, n_unique, n_rows)
+        can_linear = column_can_be_linear(series)
+        if can_linear and semantic_type in {"ordinal", "categorical"} and display_banding is None:
+            display_banding = DisplayBandingSpec(strategy="exposure_quantile", n_bins=10)
         columns.append(
             ColumnSchema(
                 name=col_name,
@@ -122,6 +139,7 @@ def infer_schema(df: pl.DataFrame, dataset_id: str, name: str) -> DatasetSchema:
                 role=role,
                 ordinal_order=ordinal_order,
                 display_banding=display_banding,
+                can_be_linear=can_linear,
             )
         )
 
@@ -189,6 +207,9 @@ def profile_dataset(lf: pl.LazyFrame) -> list[ColumnProfile]:
             for row in top_df.iter_rows(named=True)
         ]
 
+        sample = lf.select(pl.col(col_name)).collect()[col_name]
+        can_linear = column_can_be_linear(sample)
+
         profiles.append(
             ColumnProfile(
                 name=col_name,
@@ -203,6 +224,7 @@ def profile_dataset(lf: pl.LazyFrame) -> list[ColumnProfile]:
                 max_value=_safe_float(stats.get(f"{col_name}__max")) if is_numeric else None,
                 std_value=_safe_float(stats.get(f"{col_name}__std")) if is_numeric else None,
                 top_values=top_values,
+                can_be_linear=can_linear,
             )
         )
 

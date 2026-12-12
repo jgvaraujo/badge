@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from badge.api.datasets import router as datasets_router
 from badge.api.diagnostics import router as diagnostics_router
 from badge.api.models import router as models_router
+from badge.api.settings import router as settings_router
 from badge.storage.workspace import WorkspaceStore
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -50,6 +51,7 @@ def create_app(workspace: Path | str = ".badge_workspace") -> FastAPI:
     app.include_router(datasets_router)
     app.include_router(models_router)
     app.include_router(diagnostics_router)
+    app.include_router(settings_router)
 
     assets_dir = STATIC_DIR / "assets"
     if assets_dir.exists():

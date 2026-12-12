@@ -30,6 +30,7 @@ interface DataStudioProps {
   onSelectDataset: (id: string) => void;
   onDatasetsChanged: (selectId?: string) => Promise<void>;
   onGoToModeling: () => void;
+  sampleNRows?: number;
 }
 
 export function DataStudio({
@@ -38,6 +39,7 @@ export function DataStudio({
   onSelectDataset,
   onDatasetsChanged,
   onGoToModeling,
+  sampleNRows = 15000,
 }: DataStudioProps) {
   const [detail, setDetail] = useState<DatasetDetail | null>(null);
   const [columns, setColumns] = useState<ColumnSchema[]>([]);
@@ -167,7 +169,10 @@ export function DataStudio({
     setBusy(true);
     setError(null);
     try {
-      const rec = await api.createSampleDataset();
+      const rec = await api.createSampleDataset(
+        "Motor Insurance Portfolio (Sample)",
+        sampleNRows
+      );
       await onDatasetsChanged(rec.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -298,13 +303,12 @@ export function DataStudio({
           </div>
         </div>
 
-        {/* Radar Philosophy Callout */}
         <div className="rounded-xl border border-slate-200 bg-slate-900 p-4 text-slate-100 shadow-xs">
           <div className="text-xs font-semibold uppercase tracking-wide text-indigo-300">
             Data Studio · Polars Engine
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
-            Diferente do fluxo tradicional do Emblem, seus dados brutos permanecem na escala original em{" "}
+            Seus dados brutos permanecem na escala original em{" "}
             <code className="rounded bg-slate-800 px-1 text-indigo-200">raw.parquet</code>. As faixas
             definidas aqui servem apenas para exibição e inspeção gráfica.
           </p>
@@ -323,7 +327,7 @@ export function DataStudio({
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white py-20 text-center">
             <Database className="h-10 w-10 text-slate-300" />
             <h3 className="mt-3 text-base font-semibold text-slate-800">
-              Comece no Data Studio (Radar)
+              Comece no Data Studio
             </h3>
             <p className="mt-1 max-w-md text-xs text-slate-500">
               Importe seu portfólio em Parquet/CSV ou carregue o portfólio sintético de seguro auto para

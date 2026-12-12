@@ -87,12 +87,86 @@ def test_full_api_workflow(tmp_path: Path) -> None:
     assert ow_resp.json()["base_level"] == "South"
 
     # SPA routes return built index.html
-    for path in ["/", "/data", "/modeling"]:
+    for path in ["/", "/data", "/modeling", "/settings"]:
         spa = client.get(path)
         assert spa.status_code == 200
         assert "<div id=\"root\">" in spa.text
 
+    # Settings persistence
+    get_s = client.get("/api/settings")
+    assert get_s.status_code == 200
+    body = get_s.json()
+    assert body["sample_n_rows"] == 15000
+    assert body["workspace_path"]
+    assert "pvalue" == body["significance_criterion"]
+
+    put_s = client.put(
+        "/api/settings",
+        json={
+            **{k: v for k, v in body.items() if k != "workspace_path"},
+            "sample_n_rows": 5000,
+            "confidence_level": 0.99,
+            "p_insignificant": 0.15,
+        },
+    )
+    assert put_s.status_code == 200
+    assert put_s.json()["sample_n_rows"] == 5000
+    assert put_s.json()["confidence_level"] == 0.99
+    assert (tmp_path / "workspace_settings.json").exists()
+
+    get_s2 = client.get("/api/settings")
+    assert get_s2.json()["sample_n_rows"] == 5000
+    assert get_s2.json()["p_insignificant"] == 0.15
+
+    # Reject non-numeric linear via validate endpoint
+    bad = client.post(
+        "/api/models/validate",
+        json={
+            "dataset_id": ds_id,
+            "name": "Bad",
+            "family": "poisson",
+            "link": "auto",
+            "target": "claim_count",
+            "exposure": "exposure",
+            "terms": [{"column": "region", "term_type": "linear"}],
+            "standardize_numeric": True,
+        },
+    )
+    assert bad.status_code == 200
+    assert any(i["code"] == "non_numeric_linear" for i in bad.json())
+
+    # Fit with log transform
+    fit_tr = client.post(
+        "/api/models/fit",
+        json={
+            "dataset_id": ds_id,
+            "name": "Log Age",
+            "family": "poisson",
+            "link": "auto",
+            "target": "claim_count",
+            "exposure": "exposure",
+            "terms": [
+                {
+                    "column": "vehicle_value",
+                    "term_type": "linear",
+                    "transform": {"kind": "log"},
+                },
+                {"column": "region", "term_type": "categorical"},
+            ],
+            "standardize_numeric": True,
+        },
+    )
+    assert fit_tr.status_code == 200
+    mid_tr = fit_tr.json()["model"]["id"]
+    ow_tr = client.post(
+        "/api/diagnostics/one-way",
+        json={"model_id": mid_tr, "variable": "vehicle_value"},
+    )
+    assert ow_tr.status_code == 200
+    assert ow_tr.json()["is_modeled"] is True
+
     # Delete model & dataset cleanly
     assert client.delete(f"/api/models/{model_id}").status_code == 200
+    assert client.delete(f"/api/models/{mid_tr}").status_code == 200
     assert client.delete(f"/api/datasets/{ds_id}").status_code == 200
     assert client.get("/api/datasets").json() == []

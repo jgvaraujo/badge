@@ -1,4 +1,4 @@
-"""REST endpoints for Emblem-style GLM diagnostic charts and factor tables."""
+"""REST endpoints for GLM diagnostic charts and factor tables."""
 
 from __future__ import annotations
 
@@ -27,12 +27,16 @@ class OneWayRequest(BaseModel):
 @router.post("/one-way")
 def one_way_diagnostic(request: Request, payload: OneWayRequest) -> dict[str, Any]:
     store = _store(request)
+    from badge.storage.settings import SettingsStore
+
+    settings = SettingsStore(store.root).load()
     try:
         return compute_one_way_diagnostic(
             store=store,
             model_id=payload.model_id,
             variable=payload.variable,
             banding_override=payload.banding,
+            confidence_level=settings.confidence_level,
         )
     except (FileNotFoundError, KeyError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

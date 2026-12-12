@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Badge Contributors" }]
-keywords = ["actuarial", "glm", "insurance", "pricing", "polars", "glum", "emblem", "radar"]
+keywords = ["actuarial", "glm", "insurance", "pricing", "polars", "glum"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Financial and Insurance Industry",

@@ -1,4 +1,4 @@
-"""REST endpoints for Data Studio (Radar-like dataset ingestion, profiling, and schemas)."""
+"""REST endpoints for Data Studio (dataset ingestion, profiling, and schemas)."""
 
 from __future__ import annotations
 
@@ -70,7 +70,10 @@ def create_sample_dataset(
     request: Request,
     payload: SampleRequest | None = None,
 ) -> DatasetRecord:
-    req = payload or SampleRequest()
+    from badge.storage.settings import SettingsStore
+
+    settings = SettingsStore(_store(request).root).load()
+    req = payload or SampleRequest(n_rows=settings.sample_n_rows)
     n_rows = max(500, min(req.n_rows, 200_000))
     df = generate_motor_sample(n_rows=n_rows)
     dataset_id = uuid.uuid4().hex[:12]

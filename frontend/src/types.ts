@@ -25,6 +25,7 @@ export interface ColumnSchema {
   ordinal_order?: string[] | null;
   display_banding?: DisplayBandingSpec | null;
   description: string;
+  can_be_linear: boolean;
 }
 
 export interface ColumnProfile {
@@ -40,6 +41,7 @@ export interface ColumnProfile {
   max_value: number | string | null;
   std_value: number | null;
   top_values: { value: string; count: number; pct: number }[];
+  can_be_linear: boolean;
 }
 
 export interface DatasetSchema {
@@ -93,10 +95,42 @@ export interface ColumnLevelsResponse {
   }[];
 }
 
+export type TransformKind = "none" | "log" | "log1p" | "sqrt" | "poly" | "manual";
+
+export interface TransformSpec {
+  kind: TransformKind;
+  degree?: number;
+  expression?: string | null;
+}
+
 export interface TermSpec {
   column: string;
   term_type: TermType;
   base_level?: string | null;
+  transform?: TransformSpec | null;
+}
+
+export type SignificanceCriterion = "pvalue" | "se_pct" | "combined";
+
+export interface AppSettings {
+  significance_criterion: SignificanceCriterion;
+  p_insignificant: number;
+  p_borderline: number;
+  se_pct_high: number;
+  se_pct_medium: number;
+  default_family: FamilyType;
+  default_link: LinkType;
+  default_standardize_numeric: boolean;
+  default_robust_se: boolean;
+  default_alpha: number;
+  default_banding_strategy: BandingStrategy;
+  default_n_bins: number;
+  confidence_level: number;
+  show_one_way_table: boolean;
+  show_beta_table: boolean;
+  sample_n_rows: number;
+  /** Read-only workspace root returned by GET /api/settings */
+  workspace_path?: string;
 }
 
 export interface ModelSpec {
@@ -231,4 +265,6 @@ export interface OneWayDiagnosticResponse {
   cuts: number[];
   points: OneWayPoint[];
   factor_table: ParameterRow[];
+  confidence_level?: number;
+  transform?: TransformSpec | null;
 }

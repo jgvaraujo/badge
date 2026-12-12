@@ -1,4 +1,5 @@
 import type {
+  AppSettings,
   BandingPreviewResponse,
   ColumnLevelsResponse,
   ColumnSchema,
@@ -132,6 +133,19 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model_id: modelId, variable, banding: banding ?? null }),
+    });
+  },
+
+  getSettings(): Promise<AppSettings> {
+    return request<AppSettings>("/api/settings");
+  },
+
+  updateSettings(settings: AppSettings): Promise<AppSettings> {
+    const { workspace_path: _wp, ...payload } = settings;
+    return request<AppSettings>("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
     });
   },
 };
