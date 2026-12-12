@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
+import { SlidersHorizontal, Table2 } from "lucide-react";
 import { PlotlyChart } from "./PlotlyChart";
 import type { BandingStrategy, DisplayBandingSpec, OneWayDiagnosticResponse } from "../types";
 
@@ -10,6 +10,8 @@ interface OneWayChartProps {
   loading?: boolean;
   onBandingChange?: (banding: DisplayBandingSpec) => void;
   confidenceLevel?: number;
+  /** Initial visibility of the tabular One-Way view under the chart. */
+  showTableInitially?: boolean;
 }
 
 function ToggleBtn({
@@ -46,6 +48,7 @@ export function OneWayChart({
   loading = false,
   onBandingChange,
   confidenceLevel = 0.95,
+  showTableInitially = false,
 }: OneWayChartProps) {
   const [scale, setScale] = useState<ScaleMode>("response");
   const [showObserved, setShowObserved] = useState(true);
@@ -53,6 +56,7 @@ export function OneWayChart({
   const [showEffect, setShowEffect] = useState(true);
   const [showSe, setShowSe] = useState(true);
   const [showExposure, setShowExposure] = useState(true);
+  const [showTable, setShowTable] = useState(showTableInitially);
 
   const [strategy, setStrategy] = useState<BandingStrategy>(
     diagnostic.display_banding?.strategy ?? "exposure_quantile"
@@ -512,6 +516,89 @@ export function OneWayChart({
       <div className={`relative p-2 transition-opacity ${loading ? "opacity-50" : "opacity-100"}`}>
         <PlotlyChart data={traces} layout={layout} className="h-[430px] w-full" />
       </div>
+
+      <div className="flex items-center justify-between gap-2 border-t border-slate-100 px-4 py-2">
+        <button
+          type="button"
+          onClick={() => setShowTable((v) => !v)}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+            showTable
+              ? "bg-indigo-600 text-white shadow-xs"
+              : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"
+          }`}
+        >
+          <Table2 className="h-3.5 w-3.5" />
+          Tabela One-Way {showTable ? "▾" : "▸"}
+        </button>
+        <span className="text-[11px] text-slate-400">
+          {diagnostic.points.length} faixa{diagnostic.points.length === 1 ? "" : "s"}
+        </span>
+      </div>
+
+      {showTable && (
+        <div className="border-t border-slate-100">
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-xs">
+              <thead className="bg-slate-50 text-slate-600">
+                <tr>
+                  <th className="px-3 py-2 text-left font-semibold">Faixa / Nível</th>
+                  <th className="px-3 py-2 text-right font-semibold">Obs</th>
+                  <th className="px-3 py-2 text-right font-semibold">Exposição</th>
+                  <th className="px-3 py-2 text-right font-semibold">% Exp</th>
+                  <th className="px-3 py-2 text-right font-semibold">Observado</th>
+                  <th className="px-3 py-2 text-right font-semibold">Estimado</th>
+                  <th className="px-3 py-2 text-right font-semibold">A / E</th>
+                  <th className="px-3 py-2 text-right font-semibold">Relatividade</th>
+                  <th className="px-3 py-2 text-right font-semibold">IC</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 tabular-nums">
+                {diagnostic.points.map((pt) => (
+                  <tr
+                    key={`${pt.band_index}-${pt.label}`}
+                    className={pt.is_base ? "bg-emerald-50/40" : "hover:bg-slate-50"}
+                  >
+                    <td className="px-3 py-2 font-medium text-slate-900">
+                      {pt.label}
+                      {pt.is_base && (
+                        <span className="ml-2 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          BASE
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-600">
+                      {pt.n_obs.toLocaleString("pt-BR")}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-700">
+                      {pt.exposure.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-600">
+                      {pt.exposure_pct.toFixed(1)}%
+                    </td>
+                    <td className="px-3 py-2 text-right font-medium text-red-700">
+                      {pt.observed.toFixed(5)}
+                    </td>
+                    <td className="px-3 py-2 text-right font-medium text-blue-700">
+                      {pt.fitted_avg.toFixed(5)}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-700">
+                      {pt.actual_to_expected !== null ? pt.actual_to_expected.toFixed(3) : "—"}
+                    </td>
+                    <td className="px-3 py-2 text-right font-semibold text-emerald-800">
+                      {pt.relativity !== null ? pt.relativity.toFixed(4) : "—"}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-500">
+                      {pt.rel_ci_low !== null && pt.rel_ci_high !== null
+                        ? `[${pt.rel_ci_low.toFixed(3)}, ${pt.rel_ci_high.toFixed(3)}]`
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

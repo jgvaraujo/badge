@@ -10,7 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
-import { FactorTable } from "../components/FactorTable";
+import { BetasPanel } from "../components/FactorTable";
 import { OneWayChart } from "../components/OneWayChart";
 import { VariableSelector, type VariableOption } from "../components/VariableSelector";
 import type {
@@ -92,7 +92,6 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
   const [selectedVar, setSelectedVar] = useState<string | null>(null);
   const [diagnostic, setDiagnostic] = useState<OneWayDiagnosticResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
-  const [showOneWayTable, setShowOneWayTable] = useState(cfg.show_one_way_table);
 
   const canBeLinearMap = useMemo(() => {
     const map: Record<string, boolean> = {};
@@ -179,8 +178,6 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
         setStandardizeNumeric(cfg.default_standardize_numeric);
         setRobustSe(cfg.default_robust_se);
         setAlpha(cfg.default_alpha);
-        setShowOneWayTable(cfg.show_one_way_table);
-
         const initialTerms: Record<string, TermSpec> = {};
         for (const col of cols) {
           if (col.role === "feature") {
@@ -982,9 +979,9 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
         ) : (
           <>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                <div>
-                  <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-base font-bold text-slate-900">
                       {activeModelDetail.model.name}
                     </h2>
@@ -1009,6 +1006,10 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
                     {" · "}Parâmetros: <strong>{metrics?.n_params}</strong>
                   </p>
                 </div>
+                <BetasPanel
+                  allParameters={activeModelDetail.parameter_table}
+                  settings={cfg}
+                />
               </div>
 
               {metrics && (
@@ -1071,28 +1072,31 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
               )}
             </div>
 
-            <VariableSelector
-              variables={variableOptions}
-              selected={selectedVar}
-              onSelect={setSelectedVar}
-            />
-
-            {diagnostic && (
-              <OneWayChart
-                diagnostic={diagnostic}
-                loading={diagLoading}
-                onBandingChange={handleBandingChange}
-                confidenceLevel={cfg.confidence_level}
+            <div className="space-y-2">
+              <VariableSelector
+                variables={variableOptions}
+                selected={selectedVar}
+                onSelect={setSelectedVar}
               />
-            )}
 
-            <FactorTable
-              diagnostic={diagnostic}
-              allParameters={activeModelDetail.parameter_table}
-              settings={cfg}
-              showOneWay={showOneWayTable}
-              onToggleOneWay={() => setShowOneWayTable((v) => !v)}
-            />
+              {diagnostic ? (
+                <OneWayChart
+                  diagnostic={diagnostic}
+                  loading={diagLoading}
+                  onBandingChange={handleBandingChange}
+                  confidenceLevel={cfg.confidence_level}
+                  showTableInitially={cfg.show_one_way_table}
+                />
+              ) : selectedVar ? (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-400">
+                  {diagLoading ? "Carregando One-Way…" : "Sem diagnóstico para esta variável."}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-400">
+                  Selecione uma variável para o diagnóstico One-Way.
+                </div>
+              )}
+            </div>
           </>
         )}
       </section>
