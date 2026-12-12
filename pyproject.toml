@@ -1,0 +1,71 @@
+[project]
+name = "badge"
+version = "0.1.0"
+description = "Actuarial Data Studio and GLM Modeling Studio powered by Polars and glum"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Badge Contributors" }]
+keywords = ["actuarial", "glm", "insurance", "pricing", "polars", "glum", "emblem", "radar"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "glum>=3.5.0",
+    "joblib>=1.4.0",
+    "numpy>=2.0.0",
+    "polars>=1.20.0",
+    "pydantic>=2.10.0",
+    "python-multipart>=0.0.20",
+    "scipy>=1.14.0",
+    "uvicorn>=0.34.0",
+]
+
+[project.scripts]
+badge = "badge.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "nodejs-wheel>=22.0.0",
+    "pytest>=8.3.0",
+    "ruff>=0.11.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+artifacts = [
+    "src/badge/static/index.html",
+    "src/badge/static/assets/*",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/badge"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

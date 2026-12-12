@@ -1,0 +1,40 @@
+"""REST endpoints for Emblem-style GLM diagnostic charts and factor tables."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
+
+from badge.data.schema import DisplayBandingSpec
+from badge.diagnostics.one_way import compute_one_way_diagnostic
+from badge.storage.workspace import WorkspaceStore
+
+router = APIRouter(prefix="/api/diagnostics", tags=["diagnostics"])
+
+
+def _store(request: Request) -> WorkspaceStore:
+    return request.app.state.store
+
+
+class OneWayRequest(BaseModel):
+    model_id: str
+    variable: str
+    banding: DisplayBandingSpec | None = None
+
+
+@router.post("/one-way")
+def one_way_diagnostic(request: Request, payload: OneWayRequest) -> dict[str, Any]:
+    store = _store(request)
+    try:
+        return compute_one_way_diagnostic(
+            store=store,
+            model_id=payload.model_id,
+            variable=payload.variable,
+            banding_override=payload.banding,
+        )
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
