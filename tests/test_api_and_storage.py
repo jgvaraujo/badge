@@ -51,7 +51,7 @@ def test_full_api_workflow(tmp_path: Path) -> None:
     assert lvl_resp.status_code == 200
     assert lvl_resp.json()["recommended_base"] == "Southeast"
 
-    # Fit GLM
+    # Fit GLM into draft (not listed as saved)
     fit_resp = client.post(
         "/api/models/fit",
         json={
@@ -70,8 +70,66 @@ def test_full_api_workflow(tmp_path: Path) -> None:
         },
     )
     assert fit_resp.status_code == 200
-    model_id = fit_resp.json()["model"]["id"]
+    assert fit_resp.json()["is_draft"] is True
+    draft_id = fit_resp.json()["model"]["id"]
+    assert draft_id.startswith("draft__")
     assert fit_resp.json()["base_levels"]["region"] == "South"
+    listed = client.get(f"/api/models?dataset_id={ds_id}")
+    assert listed.status_code == 200
+    draft_listed = [m for m in listed.json() if m["id"].startswith("draft__")]
+    assert len(draft_listed) == 1
+    assert draft_listed[0]["name"] == "Rascunho"
+
+    # Promote draft to saved model (draft is removed)
+    save_resp = client.post(
+        "/api/models/save",
+        json={"dataset_id": ds_id, "name": "Freq Model A", "mode": "new"},
+    )
+    assert save_resp.status_code == 200
+    model_id = save_resp.json()["model"]["id"]
+    assert not model_id.startswith("draft__")
+    listed_after = client.get(f"/api/models?dataset_id={ds_id}")
+    assert listed_after.status_code == 200
+    assert not any(m["id"].startswith("draft__") for m in listed_after.json())
+    assert any(m["id"] == model_id and m["name"] == "Freq Model A" for m in listed_after.json())
+
+    # Duplicate name gets (1)
+    fit_dup = client.post(
+        "/api/models/fit",
+        json={
+            "dataset_id": ds_id,
+            "name": "Rascunho",
+            "family": "poisson",
+            "link": "log",
+            "target": "claim_count",
+            "exposure": "exposure",
+            "terms": [{"column": "region", "term_type": "categorical"}],
+        },
+    )
+    assert fit_dup.status_code == 200
+    save_dup = client.post(
+        "/api/models/save",
+        json={"dataset_id": ds_id, "name": "Freq Model A", "mode": "new"},
+    )
+    assert save_dup.status_code == 200
+    assert save_dup.json()["model"]["name"] == "Freq Model A (1)"
+
+    # Intercept-only draft fit
+    intercept_fit = client.post(
+        "/api/models/fit",
+        json={
+            "dataset_id": ds_id,
+            "name": "Rascunho",
+            "family": "poisson",
+            "link": "log",
+            "target": "claim_count",
+            "exposure": "exposure",
+            "terms": [],
+            "standardize_numeric": True,
+        },
+    )
+    assert intercept_fit.status_code == 200
+    assert intercept_fit.json()["is_draft"] is True
 
     # Rename & retrieve saved model
     ren_resp = client.patch(f"/api/models/{model_id}", json={"name": "Freq Model A (Renamed)"})
@@ -85,6 +143,16 @@ def test_full_api_workflow(tmp_path: Path) -> None:
     )
     assert ow_resp.status_code == 200
     assert ow_resp.json()["base_level"] == "South"
+
+    # Draft builder persistence
+    put_b = client.put(
+        f"/api/models/draft/{ds_id}/builder",
+        json={"state": {"modelName": "Rascunho", "family": "poisson"}},
+    )
+    assert put_b.status_code == 200
+    get_b = client.get(f"/api/models/draft/{ds_id}/builder")
+    assert get_b.status_code == 200
+    assert get_b.json()["state"]["modelName"] == "Rascunho"
 
     # SPA routes return built index.html
     for path in ["/", "/data", "/modeling", "/settings"]:

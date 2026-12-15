@@ -108,6 +108,44 @@ export const api = {
     });
   },
 
+  saveModel(payload: {
+    dataset_id: string;
+    name: string;
+    description?: string;
+    mode: "new" | "overwrite";
+    overwrite_model_id?: string | null;
+    parent_model_id?: string | null;
+  }): Promise<ModelDetailResponse> {
+    return request<ModelDetailResponse>("/api/models/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getDraft(datasetId: string): Promise<ModelDetailResponse> {
+    return request<ModelDetailResponse>(
+      `/api/models/draft/${encodeURIComponent(datasetId)}`
+    );
+  },
+
+  getDraftBuilder(
+    datasetId: string
+  ): Promise<{ dataset_id: string; state: import("./types").DraftBuilderState | null }> {
+    return request(`/api/models/draft/${encodeURIComponent(datasetId)}/builder`);
+  },
+
+  saveDraftBuilder(
+    datasetId: string,
+    state: import("./types").DraftBuilderState
+  ): Promise<{ status: string }> {
+    return request(`/api/models/draft/${encodeURIComponent(datasetId)}/builder`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state }),
+    });
+  },
+
   getModel(modelId: string): Promise<ModelDetailResponse> {
     return request<ModelDetailResponse>(`/api/models/${modelId}`);
   },
@@ -124,6 +162,12 @@ export const api = {
     return request(`/api/models/${modelId}`, { method: "DELETE" });
   },
 
+  deleteDraft(datasetId: string): Promise<{ status: string; dataset_id: string; id: string }> {
+    return request(`/api/models/draft/${encodeURIComponent(datasetId)}`, {
+      method: "DELETE",
+    });
+  },
+
   oneWayDiagnostic(
     modelId: string,
     variable: string,
@@ -133,6 +177,28 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model_id: modelId, variable, banding: banding ?? null }),
+    });
+  },
+
+  oneWayUnivariate(payload: {
+    dataset_id: string;
+    variable: string;
+    target: string;
+    exposure?: string | null;
+    weight?: string | null;
+    banding?: DisplayBandingSpec | null;
+  }): Promise<OneWayDiagnosticResponse> {
+    return request<OneWayDiagnosticResponse>("/api/diagnostics/one-way-univariate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dataset_id: payload.dataset_id,
+        variable: payload.variable,
+        target: payload.target,
+        exposure: payload.exposure ?? null,
+        weight: payload.weight ?? null,
+        banding: payload.banding ?? null,
+      }),
     });
   },
 

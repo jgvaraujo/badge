@@ -12,7 +12,8 @@ from glum import GeneralizedLinearRegressor, TweedieDistribution
 from scipy import stats
 
 from badge.data.schema import DatasetSchema
-from badge.modeling.spec import ModelSpec, TermSpec
+from badge.modeling.spec import MissingPolicy, ModelSpec, TermSpec
+from badge.modeling.transforms import apply_transform_bases, remap_categorical_levels
 from badge.modeling.validator import ValidationIssue, validate_model_spec
 
 
@@ -30,25 +31,41 @@ def _quote_col(col: str) -> str:
     return f"`{escaped}`"
 
 
-def _choose_base_level(
-    df: pl.DataFrame,
-    term: TermSpec,
-    weight_col: str | None,
-) -> tuple[str, list[str]]:
-    """Determine categorical/ordinal level ordering with the base level placed first.
+def _resolve_missing_fill(
+    series: pl.Series,
+    policy: MissingPolicy,
+    term_type: str,
+) -> tuple[pl.Series, float | str | None]:
+    """Apply MissingPolicy and return (filled_series, fill_value_used)."""
+    if policy.strategy == "error":
+        return series, None
 
-    Defaults to the highest-exposure level so that standard errors
-    are anchored on the most credible segment rather than an arbitrary rare level.
-    """
-    lvl_expr = pl.col(term.column).cast(pl.String).fill_null("(Missing)").alias("_lvl")
-    w_expr = (
-        pl.col(weight_col).cast(pl.Float64).alias("_w")
-        if weight_col and weight_col in df.columns
-        else pl.lit(1.0).alias("_w")
-    )
+    if term_type in {"categorical", "ordinal"}:
+        level = policy.missing_level or "(Missing)"
+        if policy.strategy == "impute_constant" and policy.fill_value is not None:
+            level = str(policy.fill_value)
+        filled = series.cast(pl.String).fill_null(level)
+        return filled, level
+
+    raw = series.cast(pl.Float64, strict=False)
+    if policy.strategy == "impute_mean":
+        fill = float(raw.drop_nulls().mean() or 0.0)
+    elif policy.strategy == "impute_constant":
+        fill = float(policy.fill_value) if policy.fill_value is not None else 0.0
+    else:  # impute_median or level (fallback for numeric)
+        fill = float(raw.drop_nulls().median() or 0.0)
+    return raw.fill_null(fill), fill
+
+
+def _choose_base_level(
+    levels_series: pl.Series,
+    term: TermSpec,
+    weight_arr: np.ndarray,
+) -> tuple[str, list[str]]:
+    """Determine categorical/ordinal level ordering with the base level placed first."""
+    lvl_df = pl.DataFrame({"_lvl": levels_series, "_w": weight_arr})
     agg = (
-        df.select(lvl_expr, w_expr)
-        .group_by("_lvl")
+        lvl_df.group_by("_lvl")
         .agg(pl.col("_w").sum().alias("_tot_w"), pl.len().alias("_n"))
         .sort("_tot_w", descending=True)
     )
@@ -70,13 +87,15 @@ def _prepare_design_frame(
     dict[str, str],
     dict[str, list[str]],
     dict[str, dict[str, float]],
+    dict[str, dict[str, Any]],
     str,
 ]:
     """Build a compact Polars DataFrame ready for glum + formulaic without dummy expansion."""
-    select_exprs: list[pl.Expr] = []
+    design_cols: dict[str, pl.Series] = {}
     base_levels: dict[str, str] = {}
     category_orders: dict[str, list[str]] = {}
     numeric_scalers: dict[str, dict[str, float]] = {}
+    term_meta: dict[str, dict[str, Any]] = {}
     formula_parts: list[str] = []
 
     w_arr = (
@@ -88,53 +107,84 @@ def _prepare_design_frame(
 
     for term in spec.terms:
         col = term.column
-        if term.term_type in {"categorical", "ordinal"}:
-            base, ordered = _choose_base_level(df, term, weight_col)
-            base_levels[col] = base
-            category_orders[col] = ordered
-            select_exprs.append(
-                pl.col(col)
-                .cast(pl.String)
-                .fill_null("(Missing)")
-                .cast(pl.Enum(ordered))
-                .alias(col)
-            )
-            formula_parts.append(_quote_col(col))
-        else:
-            # strict=False allows ordinal / string-numeric columns used as linear
-            raw_series = df[col].cast(pl.Float64, strict=False)
-            median_val = float(raw_series.drop_nulls().median() or 0.0)
-            filled = raw_series.fill_null(median_val)
-            x_arr = filled.to_numpy()
-            mean_val = float(np.mean(x_arr))
-            std_val = float(np.std(x_arr))
-            if std_val <= 1e-12:
-                std_val = 1.0
-            ref_val = float(np.sum(x_arr * w_arr) / w_sum)
+        design_key = term.design_key()
+        settings = spec.settings_for(col, term.term_type)
+        policy = settings.missing
+        transform = term.transform
 
-            scale = std_val if spec.standardize_numeric else 1.0
-            shift = mean_val if spec.standardize_numeric else 0.0
-            numeric_scalers[col] = {
-                "mean": mean_val,
-                "std": std_val,
-                "shift": shift,
-                "scale": scale,
-                "ref_value": ref_val,
-                "median_impute": median_val,
-                "standardized": bool(spec.standardize_numeric),
+        if term.term_type in {"categorical", "ordinal"}:
+            filled, fill_used = _resolve_missing_fill(df[col], policy, term.term_type)
+            raw_levels = [str(v) for v in filled.to_list()]
+            mapped = remap_categorical_levels(raw_levels, transform)
+            mapped_series = pl.Series(design_key, mapped, dtype=pl.String)
+            base, ordered = _choose_base_level(mapped_series, term, w_arr)
+            base_levels[design_key] = base
+            category_orders[design_key] = ordered
+            design_cols[design_key] = mapped_series.cast(pl.Enum(ordered))
+            formula_parts.append(_quote_col(design_key))
+            term_meta[design_key] = {
+                "source_column": col,
+                "variant_id": term.variant_id,
+                "label": term.label,
+                "term_type": term.term_type,
+                "transform": transform.model_dump(),
+                "missing_fill": fill_used,
+                "formula_columns": [design_key],
             }
-            if spec.standardize_numeric:
-                select_exprs.append(((filled - shift) / scale).alias(col))
-            else:
-                select_exprs.append(filled.alias(col))
-            formula_parts.append(_quote_col(col))
+        else:
+            filled, fill_used = _resolve_missing_fill(df[col], policy, "linear")
+            x_arr = filled.to_numpy().astype(np.float64)
+            bases = apply_transform_bases(x_arr, transform)
+            formula_cols: list[str] = []
+
+            for suffix, base_arr in bases:
+                design_col = term.formula_column(suffix)
+                mean_val = float(np.mean(base_arr))
+                std_val = float(np.std(base_arr))
+                if std_val <= 1e-12:
+                    std_val = 1.0
+                ref_val = float(np.sum(base_arr * w_arr) / w_sum)
+                scale = std_val if spec.standardize_numeric else 1.0
+                shift = mean_val if spec.standardize_numeric else 0.0
+                numeric_scalers[design_col] = {
+                    "mean": mean_val,
+                    "std": std_val,
+                    "shift": shift,
+                    "scale": scale,
+                    "ref_value": ref_val,
+                    "median_impute": float(fill_used) if isinstance(fill_used, (int, float)) else 0.0,
+                    "standardized": bool(spec.standardize_numeric),
+                    "source_column": col,
+                    "variant_id": term.variant_id,
+                    "base_suffix": suffix,
+                }
+                out_arr = (base_arr - shift) / scale if spec.standardize_numeric else base_arr
+                design_cols[design_col] = pl.Series(design_col, out_arr, dtype=pl.Float64)
+                formula_parts.append(_quote_col(design_col))
+                formula_cols.append(design_col)
+
+            raw_ref = float(np.sum(x_arr * w_arr) / w_sum)
+            term_meta[design_key] = {
+                "source_column": col,
+                "variant_id": term.variant_id,
+                "label": term.label,
+                "term_type": term.term_type,
+                "transform": transform.model_dump(),
+                "missing_fill": fill_used,
+                "formula_columns": formula_cols,
+                "raw_ref_value": raw_ref,
+            }
 
     for inter in spec.interactions:
         formula_parts.append(f"{_quote_col(inter.left)}:{_quote_col(inter.right)}")
 
     formula = " + ".join(formula_parts) if formula_parts else "1"
-    design_df = df.select(select_exprs) if select_exprs else pl.DataFrame({"_const": np.ones(df.height)})
-    return design_df, base_levels, category_orders, numeric_scalers, formula
+    design_df = (
+        pl.DataFrame(design_cols)
+        if design_cols
+        else pl.DataFrame({"_const": np.ones(df.height)})
+    )
+    return design_df, base_levels, category_orders, numeric_scalers, term_meta, formula
 
 
 def _extract_parameter_table(
@@ -145,6 +195,7 @@ def _extract_parameter_table(
     base_levels: dict[str, str],
     category_orders: dict[str, list[str]],
     numeric_scalers: dict[str, dict[str, float]],
+    term_meta: dict[str, dict[str, Any]],
     exposure_col: str | None,
 ) -> list[dict[str, Any]]:
     """Construct Beta Page rows on original scale with SE%, relativities, and 95% CI."""
@@ -155,7 +206,6 @@ def _extract_parameter_table(
     coefs = np.asarray(estimator.coef_, dtype=np.float64)
     intercept = float(estimator.intercept_)
 
-    # Map feature_name -> (coef, se)
     intercept_se = float(se_vec[0]) if se_vec is not None and len(se_vec) > 0 else None
     feat_map: dict[str, tuple[float, float | None]] = {}
     for idx, fname in enumerate(feature_names):
@@ -180,6 +230,9 @@ def _extract_parameter_table(
         n_obs: int,
         is_base: bool,
         scale_note: str = "",
+        variant_id: str = "basic",
+        label: str = "",
+        source_column: str = "",
     ) -> dict[str, Any]:
         z = 1.959963984540054
         if is_base:
@@ -218,6 +271,9 @@ def _extract_parameter_table(
             "exposure_pct": round(100.0 * exposure / total_exposure, 2),
             "n_obs": int(n_obs),
             "scale_note": scale_note,
+            "variant_id": variant_id,
+            "label": label or term_name,
+            "source_column": source_column or term_name,
         }
 
     rows: list[dict[str, Any]] = [
@@ -234,17 +290,21 @@ def _extract_parameter_table(
     ]
 
     for term in spec.terms:
-        col = term.column
+        design_key = term.design_key()
+        meta = term_meta.get(design_key, {})
+        display_name = term.label if term.variant_id != "basic" else term.column
+        if term.variant_id != "basic":
+            display_name = f"{term.column} [{term.label}]"
+
         if term.term_type in {"categorical", "ordinal"}:
-            base = base_levels[col]
-            ordered = category_orders[col]
+            base = base_levels[design_key]
+            ordered = category_orders[design_key]
+            # Rebuild mapped levels for exposure stats
+            settings = spec.settings_for(term.column, term.term_type)
+            filled, _ = _resolve_missing_fill(df[term.column], settings.missing, term.term_type)
+            mapped = remap_categorical_levels([str(v) for v in filled.to_list()], term.transform)
             agg = (
-                pl.DataFrame(
-                    {
-                        "_lvl": df[col].cast(pl.String).fill_null("(Missing)"),
-                        "_w": w_series,
-                    }
-                )
+                pl.DataFrame({"_lvl": mapped, "_w": w_series})
                 .group_by("_lvl")
                 .agg(pl.col("_w").sum().alias("_exp"), pl.len().alias("_n"))
             )
@@ -256,44 +316,79 @@ def _extract_parameter_table(
                 exp_v, n_v = stats_by_lvl.get(lvl, (0.0, 0))
                 if lvl == base:
                     rows.append(
-                        _make_row(col, lvl, term.term_type, 0.0, 0.0, exp_v, n_v, is_base=True)
+                        _make_row(
+                            display_name,
+                            lvl,
+                            term.term_type,
+                            0.0,
+                            0.0,
+                            exp_v,
+                            n_v,
+                            is_base=True,
+                            variant_id=term.variant_id,
+                            label=term.label,
+                            source_column=term.column,
+                        )
                     )
                 else:
-                    # Match formulaic/glum naming: `col[lvl]` or `col[T.lvl]`
                     candidates = [
-                        f"{col}[{lvl}]",
-                        f"{_quote_col(col)}[{lvl}]",
-                        f"{col}[T.{lvl}]",
-                        f"{_quote_col(col)}[T.{lvl}]",
+                        f"{design_key}[{lvl}]",
+                        f"{_quote_col(design_key)}[{lvl}]",
+                        f"{design_key}[T.{lvl}]",
+                        f"{_quote_col(design_key)}[T.{lvl}]",
                     ]
                     matched = next((feat_map[c] for c in candidates if c in feat_map), (0.0, None))
                     rows.append(
                         _make_row(
-                            col, lvl, term.term_type, matched[0], matched[1], exp_v, n_v, is_base=False
+                            display_name,
+                            lvl,
+                            term.term_type,
+                            matched[0],
+                            matched[1],
+                            exp_v,
+                            n_v,
+                            is_base=False,
+                            variant_id=term.variant_id,
+                            label=term.label,
+                            source_column=term.column,
                         )
                     )
         else:
-            scaler = numeric_scalers[col]
-            scale = scaler["scale"]
-            candidates = [col, _quote_col(col)]
-            beta_fit, se_fit = next((feat_map[c] for c in candidates if c in feat_map), (0.0, None))
-            # Transform back to original units so coefficients always reflect original data scale
-            beta_orig = beta_fit / scale
-            se_orig = (se_fit / scale) if se_fit is not None else None
-            note = "per +1 original unit (standardized internally)" if scaler["standardized"] else "per +1 original unit"
-            rows.append(
-                _make_row(
-                    col,
-                    "(Slope)",
-                    term.term_type,
-                    beta_orig,
-                    se_orig,
-                    total_exposure,
-                    df.height,
-                    is_base=False,
-                    scale_note=note,
+            formula_cols = meta.get("formula_columns") or [design_key]
+            # Single-base: report slope on original transform scale
+            # Multi-base (poly): one row per power
+            for design_col in formula_cols:
+                scaler = numeric_scalers[design_col]
+                scale = scaler["scale"]
+                candidates = [design_col, _quote_col(design_col)]
+                beta_fit, se_fit = next(
+                    (feat_map[c] for c in candidates if c in feat_map), (0.0, None)
                 )
-            )
+                beta_orig = beta_fit / scale
+                se_orig = (se_fit / scale) if se_fit is not None else None
+                suffix = scaler.get("base_suffix") or ""
+                level = f"(Slope {suffix})" if suffix else "(Slope)"
+                note = (
+                    "per +1 original unit (standardized internally)"
+                    if scaler["standardized"]
+                    else "per +1 original unit"
+                )
+                rows.append(
+                    _make_row(
+                        display_name,
+                        level,
+                        term.term_type,
+                        beta_orig,
+                        se_orig,
+                        total_exposure,
+                        df.height,
+                        is_base=False,
+                        scale_note=note,
+                        variant_id=term.variant_id,
+                        label=term.label,
+                        source_column=term.column,
+                    )
+                )
 
     return rows
 
@@ -334,9 +429,12 @@ def fit_glm_model(
         sample_weight = w_arr if sample_weight is None else sample_weight * w_arr
 
     exposure_for_weighting = spec.exposure or spec.weight
-    design_df, base_levels, category_orders, numeric_scalers, formula = _prepare_design_frame(
+    design_df, base_levels, category_orders, numeric_scalers, term_meta, formula = _prepare_design_frame(
         df, spec, exposure_for_weighting
     )
+
+    # Optional covariance submatrices for poly terms (original scale)
+    poly_cov: dict[str, list[list[float]]] = {}
 
     if spec.terms or spec.interactions:
         estimator = GeneralizedLinearRegressor(
@@ -373,8 +471,48 @@ def fit_glm_model(
                     message=f"Standard errors could not be computed cleanly ({exc}).",
                 )
             )
+
+        # Store original-scale covariance for multi-base (poly) terms when available
+        try:
+            cov_fit = np.asarray(
+                estimator.covariance_matrix(
+                    design_df,
+                    y=y,
+                    sample_weight=sample_weight,
+                    offset=offset,
+                    robust=spec.robust_se,
+                ),
+                dtype=np.float64,
+            )
+            feature_names = list(getattr(estimator, "feature_names_", []) or [])
+            # cov_fit includes intercept at [0,0]; features start at index 1
+            for term in spec.terms:
+                if term.term_type != "linear":
+                    continue
+                design_key = term.design_key()
+                meta = term_meta.get(design_key, {})
+                formula_cols = meta.get("formula_columns") or []
+                if len(formula_cols) < 2:
+                    continue
+                idxs: list[int] = []
+                scales: list[float] = []
+                ok = True
+                for fc in formula_cols:
+                    if fc not in feature_names:
+                        ok = False
+                        break
+                    idxs.append(feature_names.index(fc) + 1)  # +1 for intercept
+                    scales.append(float(numeric_scalers[fc]["scale"]))
+                if not ok or cov_fit.shape[0] <= max(idxs):
+                    continue
+                sub = cov_fit[np.ix_(idxs, idxs)].copy()
+                for i, si in enumerate(scales):
+                    for j, sj in enumerate(scales):
+                        sub[i, j] = sub[i, j] / (si * sj)
+                poly_cov[design_key] = sub.tolist()
+        except (ValueError, RuntimeError, AttributeError, np.linalg.LinAlgError):
+            pass
     else:
-        # Intercept-only baseline model (single constant column, fit_intercept=False)
         X_const = np.ones((df.height, 1), dtype=np.float64)
         estimator = GeneralizedLinearRegressor(
             family=family,
@@ -385,17 +523,14 @@ def fit_glm_model(
         estimator.fit(X_const, y=y, sample_weight=sample_weight, offset=offset)
         mu = np.asarray(estimator.predict(X_const, offset=offset), dtype=np.float64)
         lp = np.asarray(estimator.linear_predictor(X_const, offset=offset), dtype=np.float64)
-        # Expose intercept consistently for downstream extraction
         estimator.intercept_ = float(estimator.coef_[0])
         estimator.coef_ = np.array([], dtype=np.float64)
         estimator.feature_names_ = []
         se_vec = None
 
-    # Compute null model deviance for % deviance explained
     fam_inst = estimator._family_instance
     deviance = float(fam_inst.deviance(y, mu, sample_weight=sample_weight))
 
-    # Null model: intercept-only with same offset/weights
     X_null = np.ones((df.height, 1), dtype=np.float64)
     null_est = GeneralizedLinearRegressor(
         family=family, link=resolved_link, fit_intercept=False, alpha=0.0
@@ -422,7 +557,6 @@ def fit_glm_model(
     except (NotImplementedError, ValueError, ZeroDivisionError):
         log_lik = None
 
-    # Pearson dispersion estimate
     dof = max(n_obs - n_params, 1)
     try:
         var_mu = np.asarray(fam_inst.variance(mu), dtype=np.float64)
@@ -448,6 +582,7 @@ def fit_glm_model(
         base_levels=base_levels,
         category_orders=category_orders,
         numeric_scalers=numeric_scalers,
+        term_meta=term_meta,
         exposure_col=exposure_for_weighting,
     )
 
@@ -478,6 +613,8 @@ def fit_glm_model(
         "base_levels": base_levels,
         "category_orders": category_orders,
         "numeric_scalers": numeric_scalers,
+        "term_meta": term_meta,
+        "poly_cov": poly_cov,
         "parameter_table": parameter_table,
     }
 

@@ -95,10 +95,67 @@ export interface ColumnLevelsResponse {
   }[];
 }
 
+export type TransformKind =
+  | "identity"
+  | "log"
+  | "log1p"
+  | "sqrt"
+  | "poly"
+  | "clip"
+  | "group"
+  | "manual";
+
+export type MissingStrategy =
+  | "level"
+  | "impute_constant"
+  | "impute_median"
+  | "impute_mean"
+  | "error";
+
+export interface TransformSpec {
+  kind: TransformKind;
+  degree?: number;
+  clip_min?: number | null;
+  clip_max?: number | null;
+  group_map?: Record<string, string> | null;
+  expression?: string | null;
+}
+
+export interface MissingPolicy {
+  strategy: MissingStrategy;
+  missing_level?: string;
+  fill_value?: number | string | null;
+}
+
+export interface ColumnModelingSettings {
+  column: string;
+  missing: MissingPolicy;
+}
+
 export interface TermSpec {
   column: string;
   term_type: TermType;
   base_level?: string | null;
+  variant_id?: string;
+  label?: string;
+  transform?: TransformSpec;
+}
+
+/** UI state for one predictor column (collapsible group). */
+export interface TermVariant {
+  id: string;
+  label: string;
+  included: boolean;
+  term_type: TermType;
+  base_level?: string | null;
+  transform: TransformSpec;
+}
+
+export interface VariableModelingConfig {
+  column: string;
+  enabled: boolean;
+  settings: ColumnModelingSettings;
+  variants: TermVariant[];
 }
 
 export type SignificanceCriterion = "pvalue" | "se_pct" | "combined";
@@ -138,6 +195,7 @@ export interface ModelSpec {
   weight?: string | null;
   terms: TermSpec[];
   interactions?: { left: string; right: string }[];
+  column_settings?: ColumnModelingSettings[];
   standardize_numeric: boolean;
   alpha: number;
   l1_ratio: number;
@@ -168,6 +226,9 @@ export interface ParameterRow {
   exposure_pct: number;
   n_obs: number;
   scale_note: string;
+  variant_id?: string;
+  label?: string;
+  source_column?: string;
 }
 
 export interface ModelMetrics {
@@ -211,6 +272,25 @@ export interface ModelDetailResponse {
   parameter_table: ParameterRow[];
   base_levels: Record<string, string>;
   numeric_scalers: Record<string, Record<string, number | boolean>>;
+  is_draft?: boolean;
+}
+
+export interface DraftBuilderState {
+  modelName: string;
+  family: FamilyType;
+  link: LinkType;
+  tweediePower: number;
+  target: string;
+  exposure: string;
+  weight: string;
+  standardizeNumeric: boolean;
+  robustSe: boolean;
+  alpha: number;
+  variableConfigs: Record<string, VariableModelingConfig>;
+  /** Display order of candidate feature columns in the Builder. */
+  featureOrder?: string[];
+  editingSourceId: string | null;
+  selectedVar: string | null;
 }
 
 export interface OneWayPoint {
@@ -239,7 +319,7 @@ export interface OneWayPoint {
 }
 
 export interface OneWayDiagnosticResponse {
-  model_id: string;
+  model_id: string | null;
   dataset_id: string;
   variable: string;
   semantic_type: SemanticType;
@@ -248,9 +328,10 @@ export interface OneWayDiagnosticResponse {
   term_type: TermType | null;
   base_level: string | null;
   ref_value: number | null;
-  family: FamilyType;
-  link: string;
+  family: FamilyType | null;
+  link: string | null;
   is_multiplicative: boolean;
+  univariate?: boolean;
   portfolio_observed: number;
   portfolio_fitted: number;
   total_exposure: number;

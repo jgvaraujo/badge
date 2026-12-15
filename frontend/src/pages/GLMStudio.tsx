@@ -1,33 +1,70 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BarChart3,
+  Bug,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronsDown,
+  ChevronsUp,
+  ChevronRight,
+  ChevronUp,
   FolderOpen,
+  GripVertical,
+  BadgeCheck,
+  FilePenLine,
+  PanelLeftClose,
+  Pencil,
   Play,
   Plus,
-  Settings2,
+  Save,
+  Settings,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
 import { BetasPanel } from "../components/FactorTable";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ModelStructureDialog } from "../components/ModelStructureDialog";
 import { useNotifications } from "../components/NotificationCenter";
 import { OneWayChart } from "../components/OneWayChart";
+import { SaveModelDialog } from "../components/SaveModelDialog";
+import { TermVariantDialog } from "../components/TermVariantDialog";
 import { VariableSelector, type VariableOption } from "../components/VariableSelector";
+import { VariableSettingsDialog } from "../components/VariableSettingsDialog";
+import { VariableTermGroup } from "../components/VariableTermGroup";
+import {
+  flattenColumnSettings,
+  flattenIncludedTerms,
+  hydrateConfigsFromSpec,
+  isNumericContext,
+  makeBasicVariant,
+  makeVariableConfig,
+  mergeOrder,
+  moveItemInList,
+  newVariantId,
+  rootChecked,
+  termTypeFromSemantic,
+} from "../modelingDefaults";
 import type {
   AppSettings,
   ColumnLevelsResponse,
+  ColumnModelingSettings,
   DatasetDetail,
   DisplayBandingSpec,
   FamilyType,
   LinkType,
+  DraftBuilderState,
   ModelDetailResponse,
   ModelRecord,
   ModelSpec,
   OneWayDiagnosticResponse,
-  TermSpec,
-  TermType,
+  TermVariant,
   ValidationIssue,
+  VariableModelingConfig,
 } from "../types";
 
 interface GLMStudioProps {
@@ -58,26 +95,6 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   notification_toast_seconds: 5,
 };
 
-/** Map Data Studio semantic_type → GLM term_type. Data Studio is the source of truth. */
-function termTypeFromSemantic(semanticType: string): TermType {
-  if (semanticType === "integer" || semanticType === "float") return "linear";
-  if (semanticType === "ordinal") return "ordinal";
-  return "categorical";
-}
-
-function semanticLabel(semanticType: string): string {
-  switch (semanticType) {
-    case "integer":
-      return "Inteira";
-    case "float":
-      return "Float";
-    case "ordinal":
-      return "Ordinal";
-    default:
-      return "Categórica";
-  }
-}
-
 export function GLMStudio({
   activeDatasetId,
   onGoToData,
@@ -96,22 +113,61 @@ export function GLMStudio({
   const [target, setTarget] = useState("");
   const [exposure, setExposure] = useState("");
   const [weight, setWeight] = useState("");
-  const [selectedTerms, setSelectedTerms] = useState<Record<string, TermSpec>>({});
+  const [variableConfigs, setVariableConfigs] = useState<
+    Record<string, VariableModelingConfig>
+  >({});
+  const [featureOrder, setFeatureOrder] = useState<string[]>([]);
+  const [expandedCols, setExpandedCols] = useState<Record<string, boolean>>({});
   const [levelsCache, setLevelsCache] = useState<Record<string, ColumnLevelsResponse>>({});
   const [standardizeNumeric, setStandardizeNumeric] = useState(cfg.default_standardize_numeric);
   const [robustSe, setRobustSe] = useState(cfg.default_robust_se);
   const [alpha, setAlpha] = useState(cfg.default_alpha);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showBuilder, setShowBuilder] = useState(true);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [showStructureDialog, setShowStructureDialog] = useState(false);
+  const [showSaveDialog, setShowSaveDialog] = useState(false);
+  const [pendingEditModelId, setPendingEditModelId] = useState<string | null>(null);
+  const [leftWidth, setLeftWidth] = useState(360);
+  const [builderListHeight, setBuilderListHeight] = useState(420);
+  const [modelsListHeight, setModelsListHeight] = useState(192);
+  const resizingCol = useRef(false);
+  const resizingBuilder = useRef(false);
+  const resizingModels = useRef(false);
+
+  const [varReorderMode, setVarReorderMode] = useState(false);
+  const [reorderVarId, setReorderVarId] = useState<string | null>(null);
+  const [draggingVarId, setDraggingVarId] = useState<string | null>(null);
+  const [modelReorderMode, setModelReorderMode] = useState(false);
+  const [reorderModelId, setReorderModelId] = useState<string | null>(null);
+  const [draggingModelId, setDraggingModelId] = useState<string | null>(null);
+  const [modelOrder, setModelOrder] = useState<string[]>([]);
 
   const { notify } = useNotifications();
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
   const [fitting, setFitting] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedVar, setSelectedVar] = useState<string | null>(null);
   const [diagnostic, setDiagnostic] = useState<OneWayDiagnosticResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
+  const oneWaySectionRef = useRef<HTMLDivElement | null>(null);
+  const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextDraftSave = useRef(false);
+
+  /** Saved model currently being edited (overwrite target); null = fresh draft. */
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
+  const [editingSourceName, setEditingSourceName] = useState<string | null>(null);
+  /** Whether builder has local changes vs last persisted draft builder. */
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [hasFittedDraft, setHasFittedDraft] = useState(false);
+
+  const [settingsColumn, setSettingsColumn] = useState<string | null>(null);
+  const [variantDialog, setVariantDialog] = useState<{
+    column: string;
+    variantId: string | null;
+  } | null>(null);
 
   const canBeLinearMap = useMemo(() => {
     const map: Record<string, boolean> = {};
@@ -142,12 +198,185 @@ export function GLMStudio({
     []
   );
 
-  const loadModel = useCallback(
+  const hydrateBuilderFromModel = useCallback(
+    (detail: ModelDetailResponse, ds: DatasetDetail | null) => {
+      if (!ds) return;
+      const features = ds.schema.columns
+        .filter((c) => c.role === "feature")
+        .map((c) => ({ name: c.name, semantic_type: c.semantic_type }));
+      const hydrated = hydrateConfigsFromSpec(
+        detail.model.spec.terms,
+        detail.model.spec.column_settings,
+        features
+      );
+      const draft =
+        detail.is_draft ||
+        detail.model.id.startsWith("draft__") ||
+        detail.model.name === "Rascunho";
+      skipNextDraftSave.current = true;
+      setVariableConfigs(hydrated);
+      const termCols = [
+        ...new Set(detail.model.spec.terms.map((t) => t.column)),
+      ];
+      const allFeatNames = features.map((f) => f.name);
+      setFeatureOrder(mergeOrder(termCols, allFeatNames));
+      setFamily(detail.model.family);
+      setLink((detail.model.link as LinkType) || "auto");
+      setTarget(detail.model.target);
+      setExposure(detail.model.exposure ?? "");
+      setWeight(detail.model.weight ?? "");
+      setStandardizeNumeric(detail.model.spec.standardize_numeric);
+      setRobustSe(detail.model.spec.robust_se);
+      setAlpha(detail.model.spec.alpha);
+      setModelName(draft ? "Rascunho" : detail.model.name);
+      setTweediePower(detail.model.spec.tweedie_power ?? 1.5);
+    },
+    []
+  );
+
+  const applyDraftBuilderState = useCallback(
+    (state: DraftBuilderState, ds: DatasetDetail) => {
+      skipNextDraftSave.current = true;
+      setModelName(state.modelName);
+      setFamily(state.family);
+      setLink(state.link);
+      setTweediePower(state.tweediePower);
+      setTarget(state.target || ds.schema.columns.find((c) => c.role === "target")?.name || "");
+      setExposure(state.exposure ?? "");
+      setWeight(state.weight ?? "");
+      setStandardizeNumeric(state.standardizeNumeric);
+      setRobustSe(state.robustSe);
+      setAlpha(state.alpha);
+      setVariableConfigs(state.variableConfigs ?? {});
+      const avail = ds.schema.columns
+        .filter((c) => c.role !== "ignored")
+        .map((c) => c.name);
+      setFeatureOrder(mergeOrder(state.featureOrder ?? [], avail));
+      setEditingSourceId(state.editingSourceId);
+      if (state.editingSourceId) {
+        setEditingSourceName(state.modelName);
+      } else {
+        setEditingSourceName(null);
+      }
+      if (state.selectedVar) setSelectedVar(state.selectedVar);
+      setDraftDirty(false);
+    },
+    []
+  );
+
+  const buildDraftBuilderState = useCallback((): DraftBuilderState => {
+    return {
+      modelName,
+      family,
+      link,
+      tweediePower,
+      target,
+      exposure,
+      weight,
+      standardizeNumeric,
+      robustSe,
+      alpha,
+      variableConfigs,
+      featureOrder,
+      editingSourceId,
+      selectedVar,
+    };
+  }, [
+    modelName,
+    family,
+    link,
+    tweediePower,
+    target,
+    exposure,
+    weight,
+    standardizeNumeric,
+    robustSe,
+    alpha,
+    variableConfigs,
+    featureOrder,
+    editingSourceId,
+    selectedVar,
+  ]);
+
+  const modelOrderKey = (datasetId: string) => `badge:modelOrder:${datasetId}`;
+
+  const loadModelOrder = useCallback((datasetId: string): string[] => {
+    try {
+      const raw = localStorage.getItem(modelOrderKey(datasetId));
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const persistModelOrder = useCallback((datasetId: string, ids: string[]) => {
+    try {
+      localStorage.setItem(modelOrderKey(datasetId), JSON.stringify(ids));
+    } catch {
+      /* ignore quota */
+    }
+  }, []);
+
+  const isDraftModelId = (id: string) => id.startsWith("draft__");
+
+  /** Drafts always first; only saved models follow preferred order. */
+  const pinDraftsFirst = useCallback(
+    (ids: string[], list: ModelRecord[]) => {
+      const byId = new Map(list.map((m) => [m.id, m]));
+      const drafts = ids.filter((id) => {
+        const m = byId.get(id);
+        return m ? isDraftModelId(m.id) : isDraftModelId(id);
+      });
+      const saved = ids.filter((id) => {
+        const m = byId.get(id);
+        return m ? !isDraftModelId(m.id) : !isDraftModelId(id);
+      });
+      return [...drafts, ...saved];
+    },
+    []
+  );
+
+  const applyModelsWithOrder = useCallback(
+    (list: ModelRecord[], preferred?: string[]) => {
+      const base = preferred ?? modelOrder;
+      const ids = pinDraftsFirst(
+        mergeOrder(
+          base,
+          list.map((m) => m.id)
+        ),
+        list
+      );
+      const byId = new Map(list.map((m) => [m.id, m]));
+      setModelOrder(ids);
+      setModels(ids.map((id) => byId.get(id)!).filter(Boolean));
+      if (activeDatasetId) persistModelOrder(activeDatasetId, ids);
+    },
+    [activeDatasetId, modelOrder, persistModelOrder, pinDraftsFirst]
+  );
+
+  /** Click a model: view diagnostics + load its terms into the Builder (no confirm). */
+  const openModel = useCallback(
     async (modelId: string, preserveVar?: string | null) => {
       setError(null);
       try {
         const detail = await api.getModel(modelId);
+        hydrateBuilderFromModel(detail, datasetDetail);
         setActiveModelDetail(detail);
+        setShowBuilder(true);
+        const draft = isDraftModelId(modelId) || Boolean(detail.is_draft);
+        setHasFittedDraft(draft);
+        if (draft) {
+          setEditingSourceId(null);
+          setEditingSourceName(null);
+          setModelName("Rascunho");
+        } else {
+          setEditingSourceId(null);
+          setEditingSourceName(null);
+          setModelName(detail.model.name);
+        }
+        setDraftDirty(false);
         setSelectedVar((prev) =>
           pickPreservedVar(preserveVar !== undefined ? preserveVar : prev, detail, datasetDetail)
         );
@@ -155,7 +384,46 @@ export function GLMStudio({
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [datasetDetail, pickPreservedVar]
+    [datasetDetail, hydrateBuilderFromModel, pickPreservedVar]
+  );
+
+  const applyEditModel = useCallback(
+    async (modelId: string) => {
+      setPendingEditModelId(null);
+      setError(null);
+      try {
+        const detail = await api.getModel(modelId);
+        hydrateBuilderFromModel(detail, datasetDetail);
+        setEditingSourceId(modelId);
+        setEditingSourceName(detail.model.name);
+        setModelName(detail.model.name);
+        setActiveModelDetail(detail);
+        setHasFittedDraft(false);
+        setShowBuilder(true);
+        setDraftDirty(true);
+        setSelectedVar((prev) => pickPreservedVar(prev, detail, datasetDetail));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [datasetDetail, hydrateBuilderFromModel, pickPreservedVar]
+  );
+
+  /** Edit button: confirm if a draft would be replaced, then load for overwrite/save. */
+  const startEditingModel = useCallback(
+    async (modelId: string) => {
+      if (isDraftModelId(modelId)) {
+        await openModel(modelId);
+        return;
+      }
+      const hasDraftInList = models.some((m) => isDraftModelId(m.id));
+      if (draftDirty || hasFittedDraft || hasDraftInList) {
+        setPendingEditModelId(modelId);
+        return;
+      }
+      await applyEditModel(modelId);
+    },
+    [draftDirty, hasFittedDraft, models, openModel, applyEditModel]
   );
 
   useEffect(() => {
@@ -176,7 +444,18 @@ export function GLMStudio({
       .then(([ds, savedModels]) => {
         if (cancelled) return;
         setDatasetDetail(ds);
-        setModels(savedModels);
+        const preferredOrder = loadModelOrder(activeDatasetId!);
+        const orderedIds = pinDraftsFirst(
+          mergeOrder(
+            preferredOrder,
+            savedModels.map((m) => m.id)
+          ),
+          savedModels
+        );
+        setModelOrder(orderedIds);
+        if (activeDatasetId) persistModelOrder(activeDatasetId, orderedIds);
+        const byId = new Map(savedModels.map((m) => [m.id, m]));
+        setModels(orderedIds.map((id) => byId.get(id)!).filter(Boolean));
 
         const cols = ds.schema.columns;
         const defaultTarget =
@@ -196,29 +475,54 @@ export function GLMStudio({
         setStandardizeNumeric(cfg.default_standardize_numeric);
         setRobustSe(cfg.default_robust_se);
         setAlpha(cfg.default_alpha);
-        const initialTerms: Record<string, TermSpec> = {};
+        const initialConfigs: Record<string, VariableModelingConfig> = {};
         for (const col of cols) {
           if (col.role === "feature") {
-            initialTerms[col.name] = {
-              column: col.name,
-              term_type: termTypeFromSemantic(col.semantic_type),
-              base_level: null,
-            };
+            const cfg = makeVariableConfig(col.name, col.semantic_type);
+            // First draft starts empty — user opts variables in.
+            cfg.enabled = false;
+            cfg.variants = cfg.variants.map((v) => ({ ...v, included: false }));
+            initialConfigs[col.name] = cfg;
           }
         }
-        setSelectedTerms(initialTerms);
+        setVariableConfigs(initialConfigs);
+        setFeatureOrder(Object.keys(initialConfigs));
+        setExpandedCols({});
+        setEditingSourceId(null);
+        setEditingSourceName(null);
+        setDraftDirty(false);
+        setHasFittedDraft(false);
+        setShowBuilder(true);
+        setVarReorderMode(false);
+        setModelReorderMode(false);
+        setReorderVarId(null);
+        setReorderModelId(null);
+        setSelectedVar(null);
 
-        if (savedModels.length > 0) {
-          api.getModel(savedModels[0].id).then((detail) => {
-            if (cancelled) return;
-            setActiveModelDetail(detail);
-            setSelectedVar((prev) => pickPreservedVar(prev, detail, ds));
-          });
-        } else {
-          setActiveModelDetail(null);
-          setDiagnostic(null);
-          setShowBuilder(true);
-        }
+        // Restore draft builder + optional fitted draft; otherwise show latest saved model (view-only)
+        Promise.all([
+          api.getDraftBuilder(activeDatasetId!).catch(() => ({ state: null })),
+          api.getDraft(activeDatasetId!).catch(() => null),
+        ]).then(([builderRes, draftDetail]) => {
+          if (cancelled) return;
+          if (builderRes.state) {
+            applyDraftBuilderState(builderRes.state as DraftBuilderState, ds);
+          }
+          if (draftDetail) {
+            setActiveModelDetail(draftDetail);
+            setHasFittedDraft(true);
+            setSelectedVar((prev) => pickPreservedVar(prev, draftDetail, ds));
+          } else if (savedModels.length > 0) {
+            api.getModel(savedModels[0].id).then((detail) => {
+              if (cancelled) return;
+              setActiveModelDetail(detail);
+              setSelectedVar((prev) => pickPreservedVar(prev, detail, ds));
+            });
+          } else {
+            setActiveModelDetail(null);
+            setDiagnostic(null);
+          }
+        });
       })
       .catch((err) => {
         if (!cancelled) setError(err.message);
@@ -230,14 +534,22 @@ export function GLMStudio({
   }, [activeDatasetId, schemaEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!activeModelDetail || !selectedVar) {
+    if (!selectedVar || !activeDatasetId || !target) {
       setDiagnostic(null);
       return;
     }
     let cancelled = false;
     setDiagLoading(true);
-    api
-      .oneWayDiagnostic(activeModelDetail.model.id, selectedVar)
+    const request = activeModelDetail
+      ? api.oneWayDiagnostic(activeModelDetail.model.id, selectedVar)
+      : api.oneWayUnivariate({
+          dataset_id: activeDatasetId,
+          variable: selectedVar,
+          target,
+          exposure: exposure || null,
+          weight: weight || null,
+        });
+    request
       .then((res) => {
         if (!cancelled) setDiagnostic(res);
       })
@@ -250,13 +562,29 @@ export function GLMStudio({
     return () => {
       cancelled = true;
     };
-  }, [activeModelDetail?.model.id, selectedVar]);
+  }, [
+    activeModelDetail?.model.id,
+    selectedVar,
+    activeDatasetId,
+    target,
+    exposure,
+    weight,
+  ]);
 
   const handleBandingChange = async (banding: DisplayBandingSpec) => {
-    if (!activeModelDetail || !selectedVar) return;
+    if (!selectedVar || !activeDatasetId || !target) return;
     setDiagLoading(true);
     try {
-      const res = await api.oneWayDiagnostic(activeModelDetail.model.id, selectedVar, banding);
+      const res = activeModelDetail
+        ? await api.oneWayDiagnostic(activeModelDetail.model.id, selectedVar, banding)
+        : await api.oneWayUnivariate({
+            dataset_id: activeDatasetId,
+            variable: selectedVar,
+            target,
+            exposure: exposure || null,
+            weight: weight || null,
+            banding,
+          });
       setDiagnostic(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -267,24 +595,49 @@ export function GLMStudio({
 
   const candidateFeatures = useMemo(() => {
     if (!datasetDetail) return [];
-    return datasetDetail.schema.columns.filter(
+    const cols = datasetDetail.schema.columns.filter(
       (c) => c.role !== "ignored" && c.name !== target && c.name !== exposure && c.name !== weight
     );
-  }, [datasetDetail, target, exposure, weight]);
+    const order = mergeOrder(
+      featureOrder,
+      cols.map((c) => c.name)
+    );
+    const byName = new Map(cols.map((c) => [c.name, c]));
+    return order.map((name) => byName.get(name)!).filter(Boolean);
+  }, [datasetDetail, target, exposure, weight, featureOrder]);
 
   const clearValidationFeedback = () => {
     // Spec changes clear the issue list; toast history stays in the notification center
     setValidationIssues([]);
   };
 
-  const buildSpec = (): ModelSpec | null => {
+  const clearAllVariableSelections = useCallback(() => {
+    setVariableConfigs((prev) => {
+      const next: Record<string, VariableModelingConfig> = {};
+      for (const [name, cfg] of Object.entries(prev)) {
+        next[name] = {
+          ...cfg,
+          enabled: false,
+          variants: cfg.variants.map((v) => ({ ...v, included: false })),
+        };
+      }
+      return next;
+    });
+    setExpandedCols({});
+  }, []);
+
+  const buildSpec = useCallback((): ModelSpec | null => {
     if (!activeDatasetId || !target) return null;
-    const terms = Object.values(selectedTerms).filter(
+    const terms = flattenIncludedTerms(variableConfigs, featureOrder).filter(
       (t) => t.column !== target && t.column !== exposure && t.column !== weight
     );
+    const saveName =
+      modelName.trim() && modelName.trim() !== "Rascunho"
+        ? modelName.trim()
+        : `GLM ${models.filter((m) => !isDraftModelId(m.id)).length + 1}`;
     return {
       dataset_id: activeDatasetId,
-      name: modelName.trim() || `GLM ${models.length + 1}`,
+      name: saveName,
       family,
       link,
       tweedie_power: tweediePower,
@@ -292,13 +645,30 @@ export function GLMStudio({
       exposure: exposure || null,
       weight: weight || null,
       terms,
+      column_settings: flattenColumnSettings(variableConfigs),
       standardize_numeric: standardizeNumeric,
       alpha,
       l1_ratio: 0.0,
       robust_se: robustSe,
-      parent_model_id: activeModelDetail?.model.id ?? null,
+      parent_model_id: editingSourceId,
     };
-  };
+  }, [
+    activeDatasetId,
+    target,
+    variableConfigs,
+    featureOrder,
+    exposure,
+    weight,
+    modelName,
+    models,
+    family,
+    link,
+    tweediePower,
+    standardizeNumeric,
+    alpha,
+    robustSe,
+    editingSourceId,
+  ]);
 
   const handleValidate = async () => {
     const spec = buildSpec();
@@ -333,21 +703,194 @@ export function GLMStudio({
 
   const handleFit = async () => {
     const spec = buildSpec();
-    if (!spec) return;
+    if (!spec) {
+      setError("Defina o target (e o dataset) antes de treinar.");
+      return;
+    }
     setFitting(true);
     setError(null);
     clearValidationFeedback();
     try {
       const preserved = selectedVar;
       const res = await api.fitModel(spec);
+      const nextVar =
+        preserved &&
+        datasetDetail?.schema.columns.some(
+          (c) =>
+            c.name === preserved &&
+            c.role !== "ignored" &&
+            c.name !== spec.target &&
+            c.name !== spec.exposure &&
+            c.name !== spec.weight
+        )
+          ? preserved
+          : pickPreservedVar(preserved, res, datasetDetail);
+      // Remount One-Way against the new draft fit (incl. intercept-only).
+      setSelectedVar(null);
       setActiveModelDetail(res);
+      setHasFittedDraft(true);
       setValidationIssues(res.model.warnings ?? []);
+      setDraftDirty(true);
       const updatedList = await api.listModels(activeDatasetId!);
-      setModels(updatedList);
-      setModelName(`GLM ${updatedList.length + 1}`);
-      setSelectedVar(pickPreservedVar(preserved, res, datasetDetail));
-      notify("Modelo treinado e salvo com sucesso.", { tone: "ok" });
+      applyModelsWithOrder(updatedList);
+      setSelectedVar(nextVar);
+      notify(
+        spec.terms.length === 0
+          ? "Rascunho treinado (só intercepto / média). Adicione variáveis quando quiser."
+          : "Treino concluído. Explore o One-Way e salve quando gostar.",
+        { tone: "ok" }
+      );
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      notify(msg, { tone: "error" });
+    } finally {
+      setFitting(false);
+    }
+  };
+
+  const handleSaveConfirm = async (name: string, mode: "new" | "overwrite") => {
+    if (!activeDatasetId) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const preservedVar = selectedVar;
+      const res = await api.saveModel({
+        dataset_id: activeDatasetId,
+        name,
+        mode,
+        overwrite_model_id: mode === "overwrite" ? editingSourceId : null,
+        parent_model_id: editingSourceId,
+      });
+      const updatedList = await api.listModels(activeDatasetId);
+      const withoutDraft = updatedList.filter((m) => !isDraftModelId(m.id));
+      applyModelsWithOrder(withoutDraft, [
+        res.model.id,
+        ...modelOrder.filter((id) => id !== res.model.id && !isDraftModelId(id)),
+      ]);
+      setShowSaveDialog(false);
+      setEditingSourceId(null);
+      setEditingSourceName(null);
+      setHasFittedDraft(false);
+      setDraftDirty(false);
+      skipNextDraftSave.current = true;
+      // Select saved model so builder + charts hydrate like a list click.
+      await openModel(res.model.id, preservedVar);
+      notify(
+        mode === "overwrite"
+          ? `Modelo «${res.model.name}» sobrescrito.`
+          : `Modelo «${res.model.name}» salvo.`,
+        { tone: "ok" }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      notify(msg, { tone: "error" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const enterObserveOnly = useCallback(() => {
+    skipNextDraftSave.current = true;
+    setActiveModelDetail(null);
+    setHasFittedDraft(false);
+    setEditingSourceId(null);
+    setEditingSourceName(null);
+    setDraftDirty(false);
+    setValidationIssues([]);
+  }, []);
+
+  const handleDeleteDraft = async () => {
+    if (!activeDatasetId) return;
+    try {
+      try {
+        await api.deleteDraft(activeDatasetId);
+      } catch {
+        const draftId = `draft__${activeDatasetId}`;
+        await api.deleteModel(draftId).catch(() => undefined);
+      }
+      const updated = await api.listModels(activeDatasetId);
+      applyModelsWithOrder(updated.filter((m) => !isDraftModelId(m.id)));
+      clearAllVariableSelections();
+      setModelName("Rascunho");
+      setEditingSourceId(null);
+      setEditingSourceName(null);
+      setShowBuilder(true);
+      skipNextDraftSave.current = true;
+      setFitting(true);
+      setError(null);
+      setDiagnostic(null);
+      try {
+        const spec = buildSpec();
+        if (!spec) {
+          enterObserveOnly();
+          return;
+        }
+        const interceptSpec: ModelSpec = { ...spec, terms: [], column_settings: [] };
+        const res = await api.fitModel(interceptSpec);
+        const firstFeat =
+          selectedVar &&
+          datasetDetail?.schema.columns.some(
+            (c) => c.name === selectedVar && c.role === "feature"
+          )
+            ? selectedVar
+            : datasetDetail?.schema.columns.find((c) => c.role === "feature")?.name ??
+              null;
+        // Force One-Way reload even if the variable name is unchanged.
+        setSelectedVar(null);
+        setActiveModelDetail(res);
+        setHasFittedDraft(true);
+        setValidationIssues(res.model.warnings ?? []);
+        setDraftDirty(false);
+        const listed = await api.listModels(activeDatasetId);
+        applyModelsWithOrder(listed);
+        setSelectedVar(firstFeat);
+        notify("Rascunho reiniciado com modelo só de média (intercepto).", { tone: "ok" });
+      } catch (err) {
+        enterObserveOnly();
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(msg);
+        notify(msg, { tone: "error" });
+      } finally {
+        setFitting(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const startNewDraft = async () => {
+    clearAllVariableSelections();
+    setModelName("Rascunho");
+    setEditingSourceId(null);
+    setEditingSourceName(null);
+    setShowBuilder(true);
+    skipNextDraftSave.current = true;
+    setFitting(true);
+    setError(null);
+    setDiagnostic(null);
+    try {
+      const spec = buildSpec();
+      if (!spec) {
+        enterObserveOnly();
+        setError("Defina o target antes de criar o rascunho.");
+        return;
+      }
+      const interceptSpec: ModelSpec = { ...spec, terms: [], column_settings: [] };
+      const res = await api.fitModel(interceptSpec);
+      const firstFeat =
+        datasetDetail?.schema.columns.find((c) => c.role === "feature")?.name ?? null;
+      setSelectedVar(null);
+      setActiveModelDetail(res);
+      setHasFittedDraft(true);
+      setValidationIssues(res.model.warnings ?? []);
+      setDraftDirty(false);
+      const listed = await api.listModels(activeDatasetId!);
+      applyModelsWithOrder(listed);
+      setSelectedVar(firstFeat);
+    } catch (err) {
+      enterObserveOnly();
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       notify(msg, { tone: "error" });
@@ -358,15 +901,27 @@ export function GLMStudio({
 
   const handleDeleteModel = async (id: string) => {
     try {
+      if (isDraftModelId(id)) {
+        await handleDeleteDraft();
+        return;
+      }
       await api.deleteModel(id);
       const updated = await api.listModels(activeDatasetId!);
-      setModels(updated);
+      applyModelsWithOrder(updated);
+      if (editingSourceId === id) {
+        setEditingSourceId(null);
+        setEditingSourceName(null);
+      }
       if (activeModelDetail?.model.id === id) {
         if (updated.length > 0) {
-          await loadModel(updated[0].id, selectedVar);
+          const nextId =
+            mergeOrder(
+              modelOrder.filter((x) => x !== id),
+              updated.map((m) => m.id)
+            )[0] ?? updated[0].id;
+          await openModel(nextId, selectedVar);
         } else {
-          setActiveModelDetail(null);
-          setDiagnostic(null);
+          enterObserveOnly();
         }
       }
     } catch (err) {
@@ -374,31 +929,255 @@ export function GLMStudio({
     }
   };
 
-  const toggleTerm = (colName: string, semanticType: string) => {
+  const moveFeature = useCallback((fromName: string, toName: string) => {
+    setFeatureOrder((prev) => {
+      const names = candidateFeatures.map((c) => c.name);
+      const ordered = mergeOrder(prev, names);
+      const from = ordered.indexOf(fromName);
+      const to = ordered.indexOf(toName);
+      if (from < 0 || to < 0) return prev;
+      return moveItemInList(ordered, from, to);
+    });
+  }, [candidateFeatures]);
+
+  const nudgeFeature = useCallback(
+    (name: string, dir: -1 | 1) => {
+      setFeatureOrder((prev) => {
+        const names = candidateFeatures.map((c) => c.name);
+        const ordered = mergeOrder(prev, names);
+        const idx = ordered.indexOf(name);
+        if (idx < 0) return prev;
+        return moveItemInList(ordered, idx, idx + dir);
+      });
+    },
+    [candidateFeatures]
+  );
+
+  const moveModel = useCallback(
+    (fromId: string, toId: string) => {
+      if (isDraftModelId(fromId) || isDraftModelId(toId)) return;
+      setModels((prev) => {
+        const drafts = prev.filter((m) => isDraftModelId(m.id));
+        const saved = prev.filter((m) => !isDraftModelId(m.id));
+        const ids = saved.map((m) => m.id);
+        const from = ids.indexOf(fromId);
+        const to = ids.indexOf(toId);
+        if (from < 0 || to < 0) return prev;
+        const nextSavedIds = moveItemInList(ids, from, to);
+        const byId = new Map(saved.map((m) => [m.id, m]));
+        const next = [
+          ...drafts,
+          ...nextSavedIds.map((id) => byId.get(id)!).filter(Boolean),
+        ];
+        const nextIds = next.map((m) => m.id);
+        setModelOrder(nextIds);
+        if (activeDatasetId) persistModelOrder(activeDatasetId, nextIds);
+        return next;
+      });
+    },
+    [activeDatasetId, persistModelOrder]
+  );
+
+  const nudgeModel = useCallback(
+    (id: string, dir: -1 | 1) => {
+      if (isDraftModelId(id)) return;
+      setModels((prev) => {
+        const drafts = prev.filter((m) => isDraftModelId(m.id));
+        const saved = prev.filter((m) => !isDraftModelId(m.id));
+        const ids = saved.map((m) => m.id);
+        const idx = ids.indexOf(id);
+        if (idx < 0) return prev;
+        const nextSavedIds = moveItemInList(ids, idx, idx + dir);
+        if (nextSavedIds === ids) return prev;
+        const byId = new Map(saved.map((m) => [m.id, m]));
+        const next = [
+          ...drafts,
+          ...nextSavedIds.map((x) => byId.get(x)!).filter(Boolean),
+        ];
+        const nextIds = next.map((m) => m.id);
+        setModelOrder(nextIds);
+        if (activeDatasetId) persistModelOrder(activeDatasetId, nextIds);
+        return next;
+      });
+    },
+    [activeDatasetId, persistModelOrder]
+  );
+
+  // Keyboard ↑↓ while in reorder mode
+  useEffect(() => {
+    if (!varReorderMode && !modelReorderMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      const dir = e.key === "ArrowUp" ? (-1 as const) : (1 as const);
+      if (varReorderMode && reorderVarId) {
+        e.preventDefault();
+        nudgeFeature(reorderVarId, dir);
+      } else if (
+        modelReorderMode &&
+        reorderModelId &&
+        !isDraftModelId(reorderModelId)
+      ) {
+        e.preventDefault();
+        nudgeModel(reorderModelId, dir);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    varReorderMode,
+    modelReorderMode,
+    reorderVarId,
+    reorderModelId,
+    nudgeFeature,
+    nudgeModel,
+  ]);
+
+  // Persist builder draft (debounced) so the user can build gradually
+  useEffect(() => {
+    if (!activeDatasetId || skipNextDraftSave.current) {
+      skipNextDraftSave.current = false;
+      return;
+    }
+    setDraftDirty(true);
+    if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
+    draftSaveTimer.current = setTimeout(() => {
+      void api.saveDraftBuilder(activeDatasetId, buildDraftBuilderState()).catch(() => {
+        /* ignore transient save errors */
+      });
+    }, 600);
+    return () => {
+      if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
+    };
+  }, [activeDatasetId, buildDraftBuilderState]);
+
+  const ensureLevelsLoaded = useCallback(
+    async (colName: string) => {
+      if (!activeDatasetId || levelsCache[colName]) return;
+      try {
+        const res = await api.getColumnLevels(activeDatasetId, colName, exposure || null);
+        setLevelsCache((prev) => ({ ...prev, [colName]: res }));
+      } catch {
+        // ignore
+      }
+    },
+    [activeDatasetId, exposure, levelsCache]
+  );
+
+  const includedTermCount = useMemo(
+    () => flattenIncludedTerms(variableConfigs).length,
+    [variableConfigs]
+  );
+
+  const toggleRoot = (colName: string, semanticType: string) => {
     clearValidationFeedback();
-    setSelectedTerms((prev) => {
-      const next = { ...prev };
-      if (next[colName]) {
-        delete next[colName];
-      } else {
-        next[colName] = {
-          column: colName,
-          term_type: termTypeFromSemantic(semanticType),
-          base_level: null,
+    setVariableConfigs((prev) => {
+      const existing = prev[colName] ?? makeVariableConfig(colName, semanticType);
+      const currentlyOn = rootChecked(existing);
+      if (currentlyOn) {
+        return {
+          ...prev,
+          [colName]: {
+            ...existing,
+            enabled: false,
+            variants: existing.variants.map((v) => ({ ...v, included: false })),
+          },
         };
       }
-      return next;
+      const variants =
+        existing.variants.length > 0
+          ? existing.variants.map((v, i) =>
+              i === 0 || v.id === "basic" ? { ...v, included: true } : v
+            )
+          : [makeBasicVariant(semanticType)];
+      // Ensure at least basic is included
+      if (!variants.some((v) => v.included)) {
+        variants[0] = { ...variants[0], included: true };
+      }
+      return {
+        ...prev,
+        [colName]: { ...existing, enabled: true, variants },
+      };
     });
   };
 
-  const ensureLevelsLoaded = async (colName: string) => {
-    if (!activeDatasetId || levelsCache[colName]) return;
-    try {
-      const res = await api.getColumnLevels(activeDatasetId, colName, exposure || null);
-      setLevelsCache((prev) => ({ ...prev, [colName]: res }));
-    } catch {
-      // ignore
-    }
+  const toggleVariant = (colName: string, variantId: string) => {
+    clearValidationFeedback();
+    setVariableConfigs((prev) => {
+      const cfg = prev[colName];
+      if (!cfg || !cfg.enabled) return prev;
+      const variants = cfg.variants.map((v) =>
+        v.id === variantId ? { ...v, included: !v.included } : v
+      );
+      const anyOn = variants.some((v) => v.included);
+      return {
+        ...prev,
+        [colName]: {
+          ...cfg,
+          enabled: anyOn ? true : false,
+          variants,
+        },
+      };
+    });
+  };
+
+  const selectVarForOneWay = (colName: string) => {
+    setSelectedVar(colName);
+    setExpandedCols((prev) => ({ ...prev, [colName]: true }));
+    requestAnimationFrame(() => {
+      oneWaySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+
+  const saveVariant = (
+    column: string,
+    payload: Omit<TermVariant, "id"> & { id?: string }
+  ) => {
+    clearValidationFeedback();
+    setVariableConfigs((prev) => {
+      const cfg = prev[column];
+      if (!cfg) return prev;
+      if (payload.id) {
+        return {
+          ...prev,
+          [column]: {
+            ...cfg,
+            enabled: true,
+            variants: cfg.variants.map((v) =>
+              v.id === payload.id
+                ? {
+                    ...v,
+                    label: payload.label,
+                    included: payload.included,
+                    term_type: payload.term_type,
+                    base_level: payload.base_level ?? null,
+                    transform: payload.transform,
+                  }
+                : v
+            ),
+          },
+        };
+      }
+      const id = newVariantId();
+      return {
+        ...prev,
+        [column]: {
+          ...cfg,
+          enabled: true,
+          variants: [
+            ...cfg.variants,
+            {
+              id,
+              label: payload.label,
+              included: true,
+              term_type: payload.term_type,
+              base_level: payload.base_level ?? null,
+              transform: payload.transform,
+            },
+          ],
+        },
+      };
+    });
+    setVariantDialog(null);
   };
 
   const modeledColumnSet = useMemo(
@@ -406,16 +1185,34 @@ export function GLMStudio({
     [activeModelDetail]
   );
 
+  const nullPctMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of datasetDetail?.profiles ?? []) {
+      map[p.name] = p.null_pct;
+    }
+    return map;
+  }, [datasetDetail]);
+
   const variableOptions: VariableOption[] = useMemo(() => {
-    if (!datasetDetail || !activeModelDetail) return [];
-    const m = activeModelDetail.model;
-    const blocked = new Set([m.target, m.exposure, m.weight].filter(Boolean) as string[]);
+    if (!datasetDetail) return [];
+    const blocked = new Set(
+      activeModelDetail
+        ? ([
+            activeModelDetail.model.target,
+            activeModelDetail.model.exposure,
+            activeModelDetail.model.weight,
+          ].filter(Boolean) as string[])
+        : ([target, exposure, weight].filter(Boolean) as string[])
+    );
     const paramByTerm = new Map<string, { p: number | null; se_pct: number | null }[]>();
-    for (const row of activeModelDetail.parameter_table) {
-      if (row.term_type === "intercept" || row.is_base) continue;
-      const list = paramByTerm.get(row.term) ?? [];
-      list.push({ p: row.p_value, se_pct: row.se_pct });
-      paramByTerm.set(row.term, list);
+    if (activeModelDetail) {
+      for (const row of activeModelDetail.parameter_table) {
+        if (row.term_type === "intercept" || row.is_base) continue;
+        const key = row.source_column || row.term;
+        const list = paramByTerm.get(key) ?? [];
+        list.push({ p: row.p_value, se_pct: row.se_pct });
+        paramByTerm.set(key, list);
+      }
     }
 
     return datasetDetail.schema.columns
@@ -443,7 +1240,7 @@ export function GLMStudio({
         }
         return { name: c.name, inModel, significance };
       });
-  }, [datasetDetail, activeModelDetail, modeledColumnSet, cfg]);
+  }, [datasetDetail, activeModelDetail, modeledColumnSet, cfg, target, exposure, weight]);
 
   if (!activeDatasetId || !datasetDetail) {
     return (
@@ -469,371 +1266,600 @@ export function GLMStudio({
 
   const metrics = activeModelDetail?.model.metrics;
 
+  const startColResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    resizingCol.current = true;
+    const onMove = (ev: MouseEvent) => {
+      if (!resizingCol.current) return;
+      setLeftWidth(Math.min(560, Math.max(280, ev.clientX - 20)));
+    };
+    const onUp = () => {
+      resizingCol.current = false;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startBuilderResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    resizingBuilder.current = true;
+    const startY = e.clientY;
+    const startH = builderListHeight;
+    const onMove = (ev: MouseEvent) => {
+      if (!resizingBuilder.current) return;
+      setBuilderListHeight(Math.min(800, Math.max(240, startH + (ev.clientY - startY))));
+    };
+    const onUp = () => {
+      resizingBuilder.current = false;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startModelsResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    resizingModels.current = true;
+    const startY = e.clientY;
+    const startH = modelsListHeight;
+    const onMove = (ev: MouseEvent) => {
+      if (!resizingModels.current) return;
+      setModelsListHeight(Math.min(480, Math.max(96, startH + (ev.clientY - startY))));
+    };
+    const onUp = () => {
+      resizingModels.current = false;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const analyzingDraft =
+    Boolean(activeModelDetail) &&
+    (isDraftModelId(activeModelDetail!.model.id) ||
+      Boolean(activeModelDetail!.is_draft));
+
+  const viewingSavedOnly =
+    Boolean(activeModelDetail) &&
+    !analyzingDraft &&
+    !editingSourceId;
+
+  const hasDraftInList = models.some((m) => isDraftModelId(m.id));
+
+  const draftActionButtons = (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button"
+        disabled={fitting}
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleFit();
+        }}
+        title={fitting ? "Treinando…" : "Treinar rascunho"}
+        className="rounded-md bg-indigo-600 p-1.5 text-white hover:bg-indigo-700 disabled:opacity-50"
+      >
+        <Play className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        disabled={saving || !hasFittedDraft}
+        onClick={(e) => {
+          e.stopPropagation();
+          setShowSaveDialog(true);
+        }}
+        title={
+          hasFittedDraft
+            ? "Salvar o rascunho"
+            : "Treine antes de salvar"
+        }
+        className="rounded-md bg-emerald-600 p-1.5 text-white hover:bg-emerald-700 disabled:opacity-50"
+      >
+        <Save className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        title="Excluir rascunho"
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleDeleteDraft();
+        }}
+        className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+
   return (
-    <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-5 p-5 lg:grid-cols-12">
-      <aside className="space-y-4 lg:col-span-4 xl:col-span-3">
+    <div className="mx-auto flex max-w-[1600px] flex-col gap-5 p-5 lg:flex-row lg:items-start">
+      {leftCollapsed ? (
+        <aside className="flex w-10 shrink-0 flex-col items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setLeftCollapsed(false)}
+            title="Expandir painel"
+            className="rounded-lg border border-slate-200 bg-white p-2 text-slate-600 shadow-xs hover:bg-slate-50 hover:text-slate-900"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          <FolderOpen className="h-4 w-4 text-indigo-500" />
+          <FilePenLine className="h-4 w-4 text-slate-400" />
+        </aside>
+      ) : (
+      <aside className="relative w-full shrink-0 space-y-4 lg:w-auto">
+        <div
+          className="relative w-full space-y-4"
+          style={{ width: leftWidth, maxWidth: "100%" }}
+        >
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <span className="text-[10px] font-medium uppercase tracking-wide text-slate-400">
+            Painel
+          </span>
+          <button
+            type="button"
+            onClick={() => setLeftCollapsed(true)}
+            title="Recolher painel"
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+          >
+            <PanelLeftClose className="h-3.5 w-3.5" />
+            Recolher
+          </button>
+        </div>
         <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs">
-          <div className="mb-2.5 flex items-center justify-between">
-            <div className="flex items-center gap-1.5">
-              <FolderOpen className="h-4 w-4 text-indigo-600" />
-              <h2 className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                Modelos Salvos ({models.length})
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <FolderOpen className="h-4 w-4 shrink-0 text-indigo-600" />
+              <h2 className="truncate text-xs font-bold uppercase tracking-wide text-slate-700">
+                Modelos ({models.length})
               </h2>
             </div>
             <button
               type="button"
-              onClick={() => setShowBuilder((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+              onClick={() => {
+                setModelReorderMode((v) => {
+                  if (v) setReorderModelId(null);
+                  return !v;
+                });
+                setVarReorderMode(false);
+              }}
+              title={modelReorderMode ? "Concluir ordenação" : "Ordenar modelos"}
+              className={`rounded-md p-1.5 ${
+                modelReorderMode
+                  ? "bg-indigo-100 text-indigo-700"
+                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              }`}
             >
-              <Plus className="h-3.5 w-3.5" />
-              {showBuilder ? "Ocultar Builder" : "Novo GLM"}
+              {modelReorderMode ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : (
+                <ArrowUpDown className="h-3.5 w-3.5" />
+              )}
             </button>
           </div>
-          <div className="max-h-48 space-y-1.5 overflow-y-auto">
-            {models.length === 0 ? (
+          {modelReorderMode && (
+            <div className="mb-2 rounded-md bg-indigo-50 px-2.5 py-1.5 text-[11px] text-indigo-800">
+              Modo ordenação — arraste ou use ↑ ↓. Clique no ✓ para concluir.
+            </div>
+          )}
+          <div
+            className="space-y-1.5 overflow-y-auto rounded-md"
+            style={{ height: modelsListHeight }}
+          >
+            {!hasDraftInList && !modelReorderMode && (
+              <button
+                type="button"
+                disabled={fitting}
+                onClick={() => void startNewDraft()}
+                className="flex w-full items-center gap-2 rounded-lg border border-dashed border-indigo-300 bg-indigo-50/40 px-2.5 py-2.5 text-left transition hover:border-indigo-400 hover:bg-indigo-50 disabled:opacity-50"
+              >
+                <Plus className="h-4 w-4 shrink-0 text-indigo-600" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-indigo-800">
+                    {fitting ? "Criando rascunho…" : "Criar rascunho"}
+                  </div>
+                  <div className="text-[10px] text-indigo-600/80">
+                    Estima só a média; depois adicione variáveis
+                  </div>
+                </div>
+                <Play className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+              </button>
+            )}
+            {models.length === 0 && modelReorderMode ? (
               <p className="rounded-lg border border-dashed border-slate-200 p-3 text-center text-xs text-slate-400">
-                Nenhum GLM treinado neste dataset ainda.
+                Nenhum modelo para ordenar.
               </p>
             ) : (
-              models.map((m) => {
-                const isActive = m.id === activeModelDetail?.model.id;
+              models.map((m, idx) => {
+                const draft = isDraftModelId(m.id);
+                const isViewing = activeModelDetail?.model.id === m.id;
+                const selectedReorder = reorderModelId === m.id;
+                if (modelReorderMode) {
+                  const draftCount = models.filter((x) => isDraftModelId(x.id)).length;
+                  const savedIdx = idx - draftCount;
+                  const savedCount = models.length - draftCount;
+                  if (draft) {
+                    return (
+                      <div
+                        key={m.id}
+                        className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/80 px-1.5 py-1.5 opacity-90"
+                        title="Rascunho fica sempre no topo"
+                      >
+                        <span className="shrink-0 text-slate-300" aria-hidden>
+                          <GripVertical className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-semibold text-slate-600">
+                            Rascunho
+                          </div>
+                          <div className="text-[10px] text-slate-400">Fixado no topo</div>
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={m.id}
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData("text/plain", m.id);
+                        e.dataTransfer.effectAllowed = "move";
+                        setDraggingModelId(m.id);
+                        setReorderModelId(m.id);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const fromId = e.dataTransfer.getData("text/plain") || draggingModelId;
+                        if (fromId && fromId !== m.id && !isDraftModelId(fromId)) {
+                          moveModel(fromId, m.id);
+                        }
+                        setDraggingModelId(null);
+                      }}
+                      onDragEnd={() => setDraggingModelId(null)}
+                      onClick={() => setReorderModelId(m.id)}
+                      className={`flex cursor-grab items-center gap-1 rounded-lg border px-1.5 py-1.5 active:cursor-grabbing ${
+                        selectedReorder
+                          ? "border-indigo-400 bg-indigo-50/80"
+                          : "border-slate-200 bg-white"
+                      } ${draggingModelId === m.id ? "opacity-50" : ""}`}
+                    >
+                      <span className="shrink-0 text-slate-400" aria-hidden>
+                        <GripVertical className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-semibold text-slate-900">
+                          {m.name}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savedIdx <= 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setReorderModelId(m.id);
+                          nudgeModel(m.id, -1);
+                        }}
+                        className="rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                        title="Mover para cima"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savedIdx >= savedCount - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setReorderModelId(m.id);
+                          nudgeModel(m.id, 1);
+                        }}
+                        className="rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                        title="Mover para baixo"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                }
                 return (
                   <div
                     key={m.id}
-                    className={`group flex items-center justify-between rounded-lg border px-2.5 py-2 transition ${
-                      isActive
-                        ? "border-indigo-300 bg-indigo-50/70"
-                        : "border-transparent hover:border-slate-200 hover:bg-slate-50"
+                    className={`group rounded-lg border px-2 py-2 transition ${
+                      draft
+                        ? isViewing
+                          ? "border-slate-400 bg-slate-200/80"
+                          : "border-slate-200 bg-slate-100/80 hover:bg-slate-200/70"
+                        : isViewing
+                          ? "border-indigo-300 bg-indigo-50/70"
+                          : "border-transparent hover:border-slate-200 hover:bg-slate-50"
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => loadModel(m.id, selectedVar)}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <div className="truncate text-xs font-semibold text-slate-900">{m.name}</div>
-                      <div className="mt-0.5 flex items-center gap-2 text-[11px] tabular-nums text-slate-500">
-                        <span className="uppercase">{m.family}</span>
-                        <span>·</span>
-                        <span>Dev {m.metrics.deviance_explained_pct.toFixed(1)}%</span>
-                        <span>·</span>
-                        <span>{m.fit_time_ms.toFixed(0)}ms</span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      title="Excluir modelo"
-                      onClick={() => handleDeleteModel(m.id)}
-                      className="ml-1 rounded p-1 text-slate-400 opacity-0 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void openModel(m.id, selectedVar)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div
+                          className={`truncate text-xs font-semibold ${
+                            draft ? "text-slate-600" : "text-slate-900"
+                          }`}
+                        >
+                          {draft ? "Rascunho" : m.name}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 text-[11px] tabular-nums text-slate-500">
+                          <span className="uppercase">{m.family}</span>
+                          <span>·</span>
+                          <span>Dev {m.metrics.deviance_explained_pct.toFixed(1)}%</span>
+                        </div>
+                      </button>
+                      {draft ? (
+                        draftActionButtons
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            title="Editar no painel"
+                            onClick={() => void startEditingModel(m.id)}
+                            className="rounded p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-700"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Excluir modelo"
+                            onClick={() => void handleDeleteModel(m.id)}
+                            className="rounded p-1 text-slate-400 opacity-0 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 );
               })
             )}
           </div>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            title="Arraste para alterar a altura da lista de modelos"
+            onMouseDown={startModelsResize}
+            className="mt-2 flex h-3 cursor-row-resize items-center justify-center rounded hover:bg-slate-100"
+          >
+            <div className="h-1 w-12 rounded-full bg-slate-300 hover:bg-slate-500" />
+          </div>
         </div>
 
-        {showBuilder && (
-          <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-              <h3 className="text-sm font-bold text-slate-900">Construtor de GLM</h3>
-              <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
-                glum + Polars
-              </span>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                Nome do Modelo
-              </label>
-              <input
-                type="text"
-                value={modelName}
-                onChange={(e) => {
-                  setModelName(e.target.value);
-                  clearValidationFeedback();
-                }}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="flex items-center gap-2 border-b border-slate-100 pb-2">
+            {analyzingDraft || !viewingSavedOnly ? (
+              <FilePenLine
+                className="h-4 w-4 shrink-0 text-slate-500"
+                aria-label="Rascunho"
               />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-600">Família</label>
-                <select
-                  value={family}
-                  onChange={(e) => {
-                    setFamily(e.target.value as FamilyType);
-                    clearValidationFeedback();
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                >
-                  <option value="poisson">Poisson (Frequência)</option>
-                  <option value="gamma">Gamma (Severidade)</option>
-                  <option value="tweedie">Tweedie (Prêmio Puro)</option>
-                  <option value="binomial">Binomial (Logístico)</option>
-                  <option value="gaussian">Gaussian (Normal)</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-600">Link</label>
-                <select
-                  value={link}
-                  onChange={(e) => {
-                    setLink(e.target.value as LinkType);
-                    clearValidationFeedback();
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                >
-                  <option value="auto">Auto</option>
-                  <option value="log">Log</option>
-                  <option value="identity">Identity</option>
-                  <option value="logit">Logit</option>
-                </select>
-              </div>
-            </div>
-
-            {family === "tweedie" && (
-              <div>
-                <label className="mb-1 flex justify-between text-[11px] font-semibold text-slate-600">
-                  <span>Potência Tweedie (p)</span>
-                  <span className="tabular-nums text-indigo-700">{tweediePower.toFixed(2)}</span>
-                </label>
+            ) : (
+              <BadgeCheck
+                className="h-4 w-4 shrink-0 text-emerald-600"
+                aria-label="Modelo salvo"
+              />
+            )}
+            <div className="min-w-0 flex-1">
+              {viewingSavedOnly ? (
+                <div className="truncate text-sm font-semibold text-slate-800">
+                  {activeModelDetail?.model.name ?? modelName}
+                </div>
+              ) : (
                 <input
-                  type="range"
-                  min={1.05}
-                  max={1.95}
-                  step={0.05}
-                  value={tweediePower}
-                  onChange={(e) => setTweediePower(Number(e.target.value))}
-                  className="w-full accent-indigo-600"
+                  type="text"
+                  value={modelName === "Rascunho" ? "" : modelName}
+                  placeholder="Clique para nomear…"
+                  onChange={(e) => {
+                    setModelName(e.target.value.trim() ? e.target.value : "Rascunho");
+                    clearValidationFeedback();
+                  }}
+                  className="w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-sm font-semibold text-slate-900 outline-none placeholder:font-normal placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
+                  title="Nome usado ao salvar"
                 />
-              </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowStructureDialog(true)}
+              disabled={viewingSavedOnly}
+              className="shrink-0 rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              title={
+                viewingSavedOnly
+                  ? "Somente leitura neste modelo salvo"
+                  : "Estrutura do modelo"
+              }
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBuilder((v) => !v)}
+              className="shrink-0 rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              title={showBuilder ? "Recolher painel" : "Expandir painel"}
+            >
+              {showBuilder ? (
+                <ChevronUp className="h-4 w-4" />
+              ) : (
+                <ChevronDown className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+
+        {showBuilder && (
+          <>
+            {viewingSavedOnly && (
+              <p className="rounded-md bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                Somente leitura — variáveis em destaque estão no modelo. Use o lápis na lista
+                para editar num rascunho.
+              </p>
             )}
 
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-600">Target (Y)</label>
-                <select
-                  value={target}
-                  onChange={(e) => {
-                    setTarget(e.target.value);
-                    clearValidationFeedback();
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                >
-                  {datasetDetail.schema.columns.map((c) => (
-                    <option key={c.name} value={c.name}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                  Exposição (Offset)
-                </label>
-                <select
-                  value={exposure}
-                  onChange={(e) => {
-                    setExposure(e.target.value);
-                    clearValidationFeedback();
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                >
-                  <option value="">(Nenhuma)</option>
-                  {datasetDetail.schema.columns
-                    .filter((c) => c.name !== target)
-                    .map((c) => (
-                      <option key={c.name} value={c.name}>
-                        {c.name}
-                      </option>
-                    ))}
-                </select>
-              </div>
-            </div>
-
             <div>
-              <div className="mb-1.5 flex items-center justify-between">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold text-slate-600">
-                  Variáveis Explicativas ({Object.keys(selectedTerms).length})
+                  Variáveis Explicativas ({includedTermCount} termos)
                 </span>
-                <button
-                  type="button"
-                  onClick={handleValidate}
-                  title="Verifica se target, exposição e preditores estão prontos para o ajuste (domínio, nulos, linearidade)."
-                  className="text-[11px] font-medium text-indigo-600 hover:underline"
-                >
-                  Validar dados
-                </button>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: Record<string, boolean> = {};
+                      for (const col of candidateFeatures) next[col.name] = false;
+                      setExpandedCols(next);
+                    }}
+                    title="Recolher todas as variáveis"
+                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                  >
+                    <ChevronsUp className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: Record<string, boolean> = {};
+                      for (const col of candidateFeatures) next[col.name] = true;
+                      setExpandedCols(next);
+                    }}
+                    title="Expandir todas as variáveis"
+                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                  >
+                    <ChevronsDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleValidate()}
+                    disabled={viewingSavedOnly}
+                    title="Debug: valida target, exposição e preditores (domínio, nulos, linearidade)."
+                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40"
+                  >
+                    <Bug className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={viewingSavedOnly}
+                    onClick={() => {
+                      setVarReorderMode((v) => {
+                        if (v) setReorderVarId(null);
+                        return !v;
+                      });
+                      setModelReorderMode(false);
+                    }}
+                    title={
+                      varReorderMode
+                        ? "Concluir ordenação"
+                        : "Ordenar variáveis"
+                    }
+                    className={`rounded-md p-1.5 ${
+                      varReorderMode
+                        ? "bg-indigo-100 text-indigo-700"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                    } disabled:opacity-40`}
+                  >
+                    {varReorderMode ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <ArrowUpDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
               </div>
 
-              <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/70 p-2">
-                {candidateFeatures.map((col) => {
-                  const activeTerm = selectedTerms[col.name];
-                  const isNumericSemantic =
-                    col.semantic_type === "integer" || col.semantic_type === "float";
-                  const canLinear =
-                    isNumericSemantic || Boolean(canBeLinearMap[col.name]);
-                  const isCat =
-                    activeTerm &&
-                    (activeTerm.term_type === "categorical" || activeTerm.term_type === "ordinal");
-                  const lvlData = levelsCache[col.name];
-                  // Never hide the currently selected option (avoids HTML select falling back to Categ.)
-                  const showLinear =
-                    canLinear || activeTerm?.term_type === "linear";
-                  return (
-                    <div
-                      key={col.name}
-                      className="rounded-md bg-white px-2 py-1.5 text-xs ring-1 ring-slate-200/80"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(activeTerm)}
-                            onChange={() => toggleTerm(col.name, col.semantic_type)}
-                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                          />
-                          <span className="min-w-0 truncate font-medium text-slate-800">
-                            {col.name}
-                          </span>
-                          <span
-                            className="shrink-0 text-[10px] text-slate-400"
-                            title="Tipo no Data Studio"
-                          >
-                            {semanticLabel(col.semantic_type)}
-                          </span>
-                        </label>
-                        {activeTerm ? (
-                          <select
-                            value={activeTerm.term_type}
-                            onChange={(e) => {
-                              clearValidationFeedback();
-                              const nextType = e.target.value as TermType;
-                              if (nextType === "linear" && !canLinear) return;
-                              setSelectedTerms((prev) => ({
-                                ...prev,
-                                [col.name]: {
-                                  ...prev[col.name],
-                                  term_type: nextType,
-                                },
-                              }));
-                            }}
-                            className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
-                          >
-                            <option value="categorical">Categ.</option>
-                            <option value="ordinal">Ordinal</option>
-                            {showLinear && <option value="linear">Linear</option>}
-                          </select>
-                        ) : (
-                          <span className="text-[10px] font-medium text-slate-500">
-                            {termTypeFromSemantic(col.semantic_type) === "linear"
-                              ? "Linear"
-                              : termTypeFromSemantic(col.semantic_type) === "ordinal"
-                                ? "Ordinal"
-                                : "Categ."}
-                          </span>
-                        )}
-                      </div>
+              {varReorderMode && (
+                <div className="mb-1.5 rounded-md bg-indigo-50 px-2.5 py-1.5 text-[11px] text-indigo-800">
+                  Modo ordenação — arraste ou use ↑ ↓. Clique no ✓ para concluir.
+                </div>
+              )}
 
-                      {isCat && (
-                        <div className="mt-1.5 flex items-center justify-between gap-2 pl-5">
-                          <span className="text-[10px] text-slate-500">Nível base:</span>
-                          <select
-                            value={activeTerm.base_level ?? ""}
-                            onFocus={() => ensureLevelsLoaded(col.name)}
-                            onChange={(e) =>
-                              setSelectedTerms((prev) => ({
-                                ...prev,
-                                [col.name]: {
-                                  ...prev[col.name],
-                                  base_level: e.target.value || null,
-                                },
-                              }))
-                            }
-                            className="max-w-[140px] rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-700"
-                          >
-                            <option value="">Auto (maior exposição)</option>
-                            {(lvlData?.levels ?? []).map((l) => (
-                              <option key={l.level} value={l.level}>
-                                {l.level} ({l.exposure_pct.toFixed(0)}%)
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-                    </div>
+              <div
+                className="space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/70 p-2"
+                style={{ height: builderListHeight }}
+              >
+                {candidateFeatures.map((col, idx) => {
+                  const cfg =
+                    variableConfigs[col.name] ??
+                    makeVariableConfig(col.name, col.semantic_type);
+                  const expanded =
+                    expandedCols[col.name] ?? selectedVar === col.name;
+                  return (
+                    <VariableTermGroup
+                      key={col.name}
+                      config={cfg}
+                      semanticType={col.semantic_type}
+                      expanded={expanded}
+                      selectedForOneWay={selectedVar === col.name}
+                      disabled={viewingSavedOnly}
+                      reorderMode={varReorderMode && !viewingSavedOnly}
+                      selectedForReorder={reorderVarId === col.name}
+                      canMoveUp={idx > 0}
+                      canMoveDown={idx < candidateFeatures.length - 1}
+                      onToggleExpand={() =>
+                        setExpandedCols((prev) => ({
+                          ...prev,
+                          [col.name]: !expanded,
+                        }))
+                      }
+                      onToggleRoot={() => toggleRoot(col.name, col.semantic_type)}
+                      onToggleVariant={(vid) => toggleVariant(col.name, vid)}
+                      onClickName={() => selectVarForOneWay(col.name)}
+                      onOpenSettings={() => setSettingsColumn(col.name)}
+                      onEditVariant={(vid) =>
+                        setVariantDialog({ column: col.name, variantId: vid })
+                      }
+                      onAddVariant={() =>
+                        setVariantDialog({ column: col.name, variantId: null })
+                      }
+                      onSelectForReorder={() => setReorderVarId(col.name)}
+                      onMoveUp={() => {
+                        setReorderVarId(col.name);
+                        nudgeFeature(col.name, -1);
+                      }}
+                      onMoveDown={() => {
+                        setReorderVarId(col.name);
+                        nudgeFeature(col.name, 1);
+                      }}
+                      dragging={draggingVarId === col.name}
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData("text/plain", col.name);
+                        e.dataTransfer.effectAllowed = "move";
+                        setDraggingVarId(col.name);
+                        setReorderVarId(col.name);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const from =
+                          e.dataTransfer.getData("text/plain") || draggingVarId;
+                        if (from && from !== col.name) moveFeature(from, col.name);
+                        setDraggingVarId(null);
+                      }}
+                      onDragEnd={() => setDraggingVarId(null)}
+                    />
                   );
                 })}
               </div>
-            </div>
-
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900"
+              <div
+                role="separator"
+                aria-orientation="horizontal"
+                title="Arraste para alterar a altura"
+                onMouseDown={startBuilderResize}
+                className="mt-1 flex h-2 cursor-row-resize items-center justify-center"
               >
-                <Settings2 className="h-3.5 w-3.5" />
-                Opções avançadas de ajuste
-              </button>
-              {showAdvanced && (
-                <div className="mt-2 space-y-2 rounded-lg bg-slate-50 p-2.5 text-xs">
-                  <label className="flex cursor-pointer items-center gap-2 text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={standardizeNumeric}
-                      onChange={(e) => setStandardizeNumeric(e.target.checked)}
-                      className="rounded border-slate-300 text-indigo-600"
-                    />
-                    Padronizar contínuas internamente (exibe na escala original)
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={robustSe}
-                      onChange={(e) => setRobustSe(e.target.checked)}
-                      className="rounded border-slate-300 text-indigo-600"
-                    />
-                    Erros padrão robustos (Sandwich / HC)
-                  </label>
-                  <div>
-                    <label className="mb-0.5 block text-[11px] text-slate-600">
-                      Peso opcional (sample_weight)
-                    </label>
-                    <select
-                      value={weight}
-                      onChange={(e) => setWeight(e.target.value)}
-                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
-                    >
-                      <option value="">(Nenhum)</option>
-                      {datasetDetail.schema.columns
-                        .filter((c) => c.name !== target && c.name !== exposure)
-                        .map((c) => (
-                          <option key={c.name} value={c.name}>
-                            {c.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-0.5 block text-[11px] text-slate-600">
-                      Regularização L2 (alpha)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      step={0.001}
-                      value={alpha}
-                      onChange={(e) => setAlpha(Math.max(0, Number(e.target.value)))}
-                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums"
-                    />
-                  </div>
-                </div>
-              )}
+                <div className="h-1 w-10 rounded-full bg-slate-300 hover:bg-slate-400" />
+              </div>
             </div>
 
             {validationIssues.length > 0 && (
@@ -853,161 +1879,283 @@ export function GLMStudio({
                 ))}
               </div>
             )}
-
-            <button
-              type="button"
-              disabled={fitting}
-              onClick={handleFit}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
-            >
-              <Play className="h-4 w-4" />
-              {fitting ? "Ajustando GLM (glum)..." : "Treinar e Salvar GLM"}
-            </button>
-          </div>
+          </>
         )}
-      </aside>
+        </div>
 
-      <section className="space-y-4 lg:col-span-8 xl:col-span-9">
+        {/* Horizontal resize handle (desktop) */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="Arraste para alterar a largura"
+          onMouseDown={startColResize}
+          className="absolute -right-2 top-0 hidden h-full w-3 cursor-col-resize lg:block"
+        >
+          <div className="mx-auto h-full w-1 rounded-full bg-transparent hover:bg-slate-300" />
+        </div>
+        </div>
+      </aside>
+      )}
+
+      <section className="min-w-0 flex-1 space-y-4">
         {error && (
           <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700">
             {error}
           </div>
         )}
 
-        {!activeModelDetail ? (
-          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white py-24 text-center">
-            <BarChart3 className="h-11 w-11 text-slate-300" />
-            <h3 className="mt-3 text-base font-semibold text-slate-800">GLM Studio</h3>
-            <p className="mt-1 max-w-md text-xs text-slate-500">
-              Configure a família, escolha as variáveis à esquerda e clique em{" "}
-              <strong>Treinar e Salvar GLM</strong> para inspecionar gráficos One-Way e a tabela de
-              Betas.
-            </p>
+        {activeModelDetail ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-bold text-slate-900">
+                    {activeModelDetail.model.name}
+                  </h2>
+                  <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold uppercase text-indigo-700">
+                    {activeModelDetail.model.family} · {activeModelDetail.model.link}
+                  </span>
+                  {metrics?.converged && (
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Convergiu ({metrics.n_iter} iter ·{" "}
+                      {activeModelDetail.model.fit_time_ms.toFixed(0)}ms)
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Target: <strong>{activeModelDetail.model.target}</strong>
+                  {activeModelDetail.model.exposure && (
+                    <>
+                      {" · "}Exposição: <strong>{activeModelDetail.model.exposure}</strong>
+                    </>
+                  )}
+                  {" · "}Parâmetros: <strong>{metrics?.n_params}</strong>
+                </p>
+              </div>
+              <BetasPanel
+                allParameters={activeModelDetail.parameter_table}
+                settings={cfg}
+              />
+            </div>
+
+            {metrics && (
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 tabular-nums">
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">% Dev. Explicada</div>
+                  <div className="text-base font-bold text-indigo-700">
+                    {metrics.deviance_explained_pct.toFixed(2)}%
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">Deviance</div>
+                  <div className="text-base font-bold text-slate-900">
+                    {metrics.deviance.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">AIC</div>
+                  <div className="text-base font-bold text-slate-900">
+                    {metrics.aic !== null
+                      ? metrics.aic.toLocaleString("pt-BR", { maximumFractionDigits: 1 })
+                      : "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">BIC</div>
+                  <div className="text-base font-bold text-slate-900">
+                    {metrics.bic !== null
+                      ? metrics.bic.toLocaleString("pt-BR", { maximumFractionDigits: 1 })
+                      : "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">A / E Global</div>
+                  <div className="text-base font-bold text-emerald-700">
+                    {metrics.actual_to_expected.toFixed(4)}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">Dispersão</div>
+                  <div className="text-base font-bold text-slate-900">
+                    {metrics.dispersion !== null ? metrics.dispersion.toFixed(3) : "—"}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeModelDetail.model.warnings.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {activeModelDetail.model.warnings.map((w, i) => (
+                  <div
+                    key={i}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800 ring-1 ring-amber-200"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    {w.message}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         ) : (
-          <>
-            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base font-bold text-slate-900">
-                      {activeModelDetail.model.name}
-                    </h2>
-                    <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold uppercase text-indigo-700">
-                      {activeModelDetail.model.family} · {activeModelDetail.model.link}
-                    </span>
-                    {metrics?.converged && (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Convergiu ({metrics.n_iter} iter ·{" "}
-                        {activeModelDetail.model.fit_time_ms.toFixed(0)}ms)
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Target: <strong>{activeModelDetail.model.target}</strong>
-                    {activeModelDetail.model.exposure && (
-                      <>
-                        {" · "}Exposição: <strong>{activeModelDetail.model.exposure}</strong>
-                      </>
-                    )}
-                    {" · "}Parâmetros: <strong>{metrics?.n_params}</strong>
-                  </p>
-                </div>
-                <BetasPanel
-                  allParameters={activeModelDetail.parameter_table}
-                  settings={cfg}
-                />
-              </div>
-
-              {metrics && (
-                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 tabular-nums">
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[11px] text-slate-500">% Dev. Explicada</div>
-                    <div className="text-base font-bold text-indigo-700">
-                      {metrics.deviance_explained_pct.toFixed(2)}%
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[11px] text-slate-500">Deviance</div>
-                    <div className="text-base font-bold text-slate-900">
-                      {metrics.deviance.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[11px] text-slate-500">AIC</div>
-                    <div className="text-base font-bold text-slate-900">
-                      {metrics.aic !== null
-                        ? metrics.aic.toLocaleString("pt-BR", { maximumFractionDigits: 1 })
-                        : "—"}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[11px] text-slate-500">BIC</div>
-                    <div className="text-base font-bold text-slate-900">
-                      {metrics.bic !== null
-                        ? metrics.bic.toLocaleString("pt-BR", { maximumFractionDigits: 1 })
-                        : "—"}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[11px] text-slate-500">A / E Global</div>
-                    <div className="text-base font-bold text-emerald-700">
-                      {metrics.actual_to_expected.toFixed(4)}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[11px] text-slate-500">Dispersão</div>
-                    <div className="text-base font-bold text-slate-900">
-                      {metrics.dispersion !== null ? metrics.dispersion.toFixed(3) : "—"}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {activeModelDetail.model.warnings.length > 0 && (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {activeModelDetail.model.warnings.map((w, i) => (
-                    <div
-                      key={i}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800 ring-1 ring-amber-200"
-                    >
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      {w.message}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <VariableSelector
-                variables={variableOptions}
-                selected={selectedVar}
-                onSelect={setSelectedVar}
-              />
-
-              {diagnostic ? (
-                <OneWayChart
-                  diagnostic={diagnostic}
-                  loading={diagLoading}
-                  onBandingChange={handleBandingChange}
-                  confidenceLevel={cfg.confidence_level}
-                  showTableInitially={cfg.show_one_way_table}
-                />
-              ) : selectedVar ? (
-                <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-400">
-                  {diagLoading ? "Carregando One-Way…" : "Sem diagnóstico para esta variável."}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-400">
-                  Selecione uma variável para o diagnóstico One-Way.
-                </div>
-              )}
-            </div>
-          </>
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white px-4 py-6 text-center">
+            <BarChart3 className="mx-auto h-8 w-8 text-slate-300" />
+            <h3 className="mt-2 text-sm font-semibold text-slate-800">One-Way univariado</h3>
+            <p className="mt-1 text-xs text-slate-500">
+              Clique no nome de uma variável à esquerda para ver a curva observada. Treine um GLM
+              para comparar estimado e efeito na base.
+            </p>
+          </div>
         )}
+
+        <div ref={oneWaySectionRef} className="space-y-2">
+          {!activeModelDetail && diagnostic?.univariate && (
+            <div className="rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800 ring-1 ring-amber-200">
+              Modo univariado — treine o modelo para ver estimado e efeito na base.
+            </div>
+          )}
+          <VariableSelector
+            variables={variableOptions}
+            selected={selectedVar}
+            onSelect={setSelectedVar}
+          />
+
+          {diagnostic ? (
+            <OneWayChart
+              diagnostic={diagnostic}
+              loading={diagLoading}
+              onBandingChange={handleBandingChange}
+              confidenceLevel={cfg.confidence_level}
+              showTableInitially={false}
+            />
+          ) : selectedVar ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-400">
+              {diagLoading ? "Carregando One-Way…" : "Sem diagnóstico para esta variável."}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-400">
+              Selecione uma variável para o diagnóstico One-Way.
+            </div>
+          )}
+        </div>
       </section>
+
+      {settingsColumn && variableConfigs[settingsColumn] && (
+        <VariableSettingsDialog
+          column={settingsColumn}
+          termType={
+            variableConfigs[settingsColumn].variants[0]?.term_type ??
+            termTypeFromSemantic(
+              datasetDetail.schema.columns.find((c) => c.name === settingsColumn)
+                ?.semantic_type ?? "categorical"
+            )
+          }
+          nullPct={nullPctMap[settingsColumn] ?? null}
+          settings={variableConfigs[settingsColumn].settings}
+          onClose={() => setSettingsColumn(null)}
+          onSave={(settings: ColumnModelingSettings) => {
+            setVariableConfigs((prev) => ({
+              ...prev,
+              [settingsColumn]: {
+                ...prev[settingsColumn],
+                settings,
+              },
+            }));
+            setSettingsColumn(null);
+            clearValidationFeedback();
+          }}
+        />
+      )}
+
+      {variantDialog && (() => {
+        const col = datasetDetail.schema.columns.find(
+          (c) => c.name === variantDialog.column
+        );
+        if (!col) return null;
+        const cfg =
+          variableConfigs[col.name] ?? makeVariableConfig(col.name, col.semantic_type);
+        const numeric = isNumericContext(col.semantic_type, Boolean(canBeLinearMap[col.name]));
+        const editing = variantDialog.variantId
+          ? cfg.variants.find((v) => v.id === variantDialog.variantId) ?? null
+          : null;
+        return (
+          <TermVariantDialog
+            column={col.name}
+            isNumeric={numeric}
+            defaultTermType={termTypeFromSemantic(col.semantic_type)}
+            levels={levelsCache[col.name] ?? null}
+            levelsLoading={!levelsCache[col.name]}
+            initial={editing}
+            existingLabels={cfg.variants.map((v) => v.label)}
+            onEnsureLevels={() => {
+              void ensureLevelsLoaded(col.name);
+            }}
+            onClose={() => setVariantDialog(null)}
+            onSave={(payload) => saveVariant(col.name, payload)}
+          />
+        );
+      })()}
+
+      {showStructureDialog && (
+        <ModelStructureDialog
+          modelName={modelName}
+          family={family}
+          link={link}
+          tweediePower={tweediePower}
+          target={target}
+          exposure={exposure}
+          weight={weight}
+          standardizeNumeric={standardizeNumeric}
+          robustSe={robustSe}
+          alpha={alpha}
+          showAdvanced={showAdvanced}
+          columns={datasetDetail.schema.columns.map((c) => ({ name: c.name }))}
+          onClose={() => setShowStructureDialog(false)}
+          onChange={(patch) => {
+            clearValidationFeedback();
+            if ("modelName" in patch) setModelName(String(patch.modelName));
+            if ("family" in patch) setFamily(patch.family as FamilyType);
+            if ("link" in patch) setLink(patch.link as LinkType);
+            if ("tweediePower" in patch) setTweediePower(Number(patch.tweediePower));
+            if ("target" in patch) setTarget(String(patch.target));
+            if ("exposure" in patch) setExposure(String(patch.exposure));
+            if ("weight" in patch) setWeight(String(patch.weight));
+            if ("standardizeNumeric" in patch)
+              setStandardizeNumeric(Boolean(patch.standardizeNumeric));
+            if ("robustSe" in patch) setRobustSe(Boolean(patch.robustSe));
+            if ("alpha" in patch) setAlpha(Number(patch.alpha));
+            if ("showAdvanced" in patch) setShowAdvanced(Boolean(patch.showAdvanced));
+          }}
+        />
+      )}
+
+      {showSaveDialog && (
+        <SaveModelDialog
+          defaultName={
+            editingSourceName ||
+            (modelName && modelName !== "Rascunho"
+              ? modelName
+              : `GLM ${models.filter((m) => !isDraftModelId(m.id)).length + 1}`)
+          }
+          canOverwrite={Boolean(editingSourceId && !isDraftModelId(editingSourceId))}
+          overwriteLabel={editingSourceName}
+          onClose={() => setShowSaveDialog(false)}
+          onSaveNew={(name) => void handleSaveConfirm(name, "new")}
+          onOverwrite={(name) => void handleSaveConfirm(name, "overwrite")}
+        />
+      )}
+
+      {pendingEditModelId && (
+        <ConfirmDialog
+          title="Substituir rascunho?"
+          message="Há um rascunho em andamento. Editar este modelo substitui o rascunho atual no Builder."
+          confirmLabel="Substituir rascunho"
+          cancelLabel="Cancelar"
+          onClose={() => setPendingEditModelId(null)}
+          onConfirm={() => void applyEditModel(pendingEditModelId)}
+        />
+      )}
     </div>
   );
 }

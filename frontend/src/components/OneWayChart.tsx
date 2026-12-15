@@ -151,6 +151,7 @@ export function OneWayChart({
           hovertemplate: "Efeito Base: %{y:.5f}<extra></extra>",
         });
       }
+      // Fitted avg is available for every band (modeled or not / intercept-only).
       if (showFitted) {
         dataTraces.push({
           type: "scatter",
@@ -361,8 +362,8 @@ export function OneWayChart({
               No modelo ({diagnostic.term_type})
             </span>
           ) : (
-            <span className="inline-flex items-center rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700 ring-1 ring-amber-200">
-              Candidata (fora do modelo)
+            <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 ring-1 ring-slate-200">
+              Fora do modelo · média do fit
             </span>
           )}
           {diagnostic.base_level && (

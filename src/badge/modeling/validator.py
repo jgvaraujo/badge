@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Literal
 
+import numpy as np
 import polars as pl
 from pydantic import BaseModel
 
 from badge.data.profiler import column_can_be_linear
 from badge.data.schema import DatasetSchema
 from badge.modeling.spec import ModelSpec
+from badge.modeling.transforms import check_transform_domain
 
 
 class ValidationIssue(BaseModel):
@@ -60,7 +62,8 @@ def validate_model_spec(
             )
         )
 
-    seen_terms: set[str] = set()
+    seen_keys: set[str] = set()
+    seen_labels: dict[str, set[str]] = {}
     for term in spec.terms:
         if term.column not in available:
             issues.append(
@@ -80,16 +83,61 @@ def validate_model_spec(
                     message=f"Column '{term.column}' cannot be both a predictor and target/exposure/weight.",
                 )
             )
-        if term.column in seen_terms:
+        key = term.design_key()
+        if key in seen_keys:
             issues.append(
                 ValidationIssue(
                     severity="error",
                     column=term.column,
                     code="duplicate_term",
-                    message=f"Column '{term.column}' is listed more than once in terms.",
+                    message=(
+                        f"Variant '{term.label}' ({term.variant_id}) on '{term.column}' "
+                        "is listed more than once."
+                    ),
                 )
             )
-        seen_terms.add(term.column)
+        seen_keys.add(key)
+
+        labels = seen_labels.setdefault(term.column, set())
+        if term.label in labels:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    column=term.column,
+                    code="duplicate_variant_label",
+                    message=f"Duplicate variant label '{term.label}' on column '{term.column}'.",
+                )
+            )
+        labels.add(term.label)
+
+        if term.transform.kind == "group" and term.term_type == "linear":
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    column=term.column,
+                    code="group_on_linear",
+                    message=f"Group transform cannot be applied to linear term '{term.column}'.",
+                )
+            )
+        if term.transform.kind in {
+            "log",
+            "log1p",
+            "sqrt",
+            "poly",
+            "clip",
+            "manual",
+        } and term.term_type in {"categorical", "ordinal"}:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    column=term.column,
+                    code="numeric_transform_on_factor",
+                    message=(
+                        f"Numeric transform '{term.transform.kind}' cannot be applied to "
+                        f"categorical/ordinal term '{term.column}'."
+                    ),
+                )
+            )
 
     if any(i.severity == "error" for i in issues):
         return issues
@@ -219,6 +267,8 @@ def validate_model_spec(
     )
     total_w = float(weight_series.sum()) or 1.0
 
+    warned_null_cols: set[str] = set()
+
     for term in spec.terms:
         col = df[term.column]
         n_null = int(col.null_count())
@@ -227,6 +277,8 @@ def validate_model_spec(
         can_linear = (
             col_meta.can_be_linear if col_meta is not None else column_can_be_linear(col)
         )
+        settings = spec.settings_for(term.column, term.term_type)
+        policy = settings.missing
 
         if term.term_type == "linear" and not can_linear:
             issues.append(
@@ -242,7 +294,7 @@ def validate_model_spec(
             )
             continue
 
-        if n_unique <= 1:
+        if n_unique <= 1 and n_null == 0:
             issues.append(
                 ValidationIssue(
                     severity="error",
@@ -254,39 +306,122 @@ def validate_model_spec(
             continue
 
         if n_null > 0:
-            handling = (
-                "grouped into '(Missing)' level"
-                if term.term_type in {"categorical", "ordinal"}
-                else "imputed with column median during fit"
-            )
-            issues.append(
-                ValidationIssue(
-                    severity="warning",
-                    column=term.column,
-                    code="predictor_nulls",
-                    message=f"Predictor '{term.column}' has {n_null} nulls ({handling}).",
+            if policy.strategy == "error":
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        column=term.column,
+                        code="predictor_nulls_blocked",
+                        message=(
+                            f"Predictor '{term.column}' has {n_null} nulls and missing strategy "
+                            "is set to 'error'."
+                        ),
+                    )
                 )
-            )
+            elif term.column not in warned_null_cols:
+                null_pct = 100.0 * n_null / max(df.height, 1)
+                handling = (
+                    f"level '{policy.missing_level}'"
+                    if policy.strategy == "level"
+                    else policy.strategy
+                )
+                issues.append(
+                    ValidationIssue(
+                        severity="warning",
+                        column=term.column,
+                        code="predictor_nulls",
+                        message=(
+                            f"Predictor '{term.column}' has {n_null} nulls "
+                            f"({null_pct:.1f}%; handled as {handling})."
+                        ),
+                    )
+                )
+                if null_pct >= 30:
+                    issues.append(
+                        ValidationIssue(
+                            severity="warning",
+                            column=term.column,
+                            code="high_null_pct",
+                            message=(
+                                f"Predictor '{term.column}' has high missingness "
+                                f"({null_pct:.1f}%); review missing policy."
+                            ),
+                        )
+                    )
+                warned_null_cols.add(term.column)
+
+        if term.term_type == "linear":
+            x_arr = col.cast(pl.Float64, strict=False).drop_nulls().to_numpy()
+            domain_err = check_transform_domain(term.transform, x_arr)
+            if domain_err:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        column=term.column,
+                        code="transform_domain",
+                        message=f"Variant '{term.label}' on '{term.column}': {domain_err}",
+                    )
+                )
+            if term.transform.clip_min is not None or term.transform.clip_max is not None:
+                clipped = x_arr.copy()
+                if term.transform.clip_min is not None:
+                    clipped = np.maximum(clipped, term.transform.clip_min)
+                if term.transform.clip_max is not None:
+                    clipped = np.minimum(clipped, term.transform.clip_max)
+                n_cut = int(np.sum(clipped != x_arr))
+                cut_pct = 100.0 * n_cut / max(len(x_arr), 1)
+                if cut_pct >= 5:
+                    issues.append(
+                        ValidationIssue(
+                            severity="warning",
+                            column=term.column,
+                            code="clip_heavy",
+                            message=(
+                                f"Variant '{term.label}' clips {cut_pct:.1f}% of values on "
+                                f"'{term.column}'."
+                            ),
+                        )
+                    )
 
         if term.term_type in {"categorical", "ordinal"}:
-            if n_unique > 50:
+            if term.transform.kind == "group" and term.transform.group_map:
+                mapped_vals = set(term.transform.group_map.values())
+                if not mapped_vals:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            column=term.column,
+                            code="empty_group_map",
+                            message=f"Variant '{term.label}' on '{term.column}' has an empty grouping.",
+                        )
+                    )
+                n_groups = len(mapped_vals)
+            else:
+                n_groups = n_unique
+
+            if n_groups > 50:
                 issues.append(
                     ValidationIssue(
                         severity="warning",
                         column=term.column,
                         code="high_cardinality",
-                        message=f"Factor '{term.column}' has {n_unique} levels; consider grouping rare levels.",
+                        message=(
+                            f"Factor '{term.column}' [{term.label}] has {n_groups} levels; "
+                            "consider grouping rare levels."
+                        ),
                     )
                 )
 
-            # Check thin exposure levels
+            miss_level = policy.missing_level or "(Missing)"
+            raw_lvls = [str(v) for v in col.cast(pl.String).fill_null(miss_level).to_list()]
+            if term.transform.kind == "group" and term.transform.group_map:
+                mapping = term.transform.group_map
+                mapped_lvls = [mapping.get(v, v) for v in raw_lvls]
+            else:
+                mapped_lvls = raw_lvls
+
             lvl_df = (
-                pl.DataFrame(
-                    {
-                        "lvl": col.cast(pl.String).fill_null("(Missing)"),
-                        "w": weight_series,
-                    }
-                )
+                pl.DataFrame({"lvl": mapped_lvls, "w": weight_series})
                 .group_by("lvl")
                 .agg(pl.len().alias("n"), pl.col("w").sum().alias("w"))
             )
@@ -300,8 +435,9 @@ def validate_model_spec(
                         column=term.column,
                         code="thin_levels",
                         message=(
-                            f"Factor '{term.column}' has {thin.height} thin level(s) "
-                            f"({sample_lvls}{suffix}) with <30 rows or <0.5% exposure; expect wide SEs."
+                            f"Factor '{term.column}' [{term.label}] has {thin.height} thin "
+                            f"level(s) ({sample_lvls}{suffix}) with <30 rows or <0.5% exposure; "
+                            "expect wide SEs."
                         ),
                     )
                 )

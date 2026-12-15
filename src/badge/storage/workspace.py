@@ -243,6 +243,35 @@ class WorkspaceStore:
     def model_predictions_path(self, model_id: str) -> Path:
         return self.model_dir(model_id) / "predictions.parquet"
 
+    @staticmethod
+    def draft_model_id(dataset_id: str) -> str:
+        """Stable id for the per-dataset fitted draft (excluded from list_models)."""
+        return f"draft__{dataset_id}"
+
+    @staticmethod
+    def is_draft_id(model_id: str) -> bool:
+        return model_id.startswith("draft__")
+
+    def draft_builder_path(self, dataset_id: str) -> Path:
+        d = self.root / "drafts" / dataset_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "builder.json"
+
+    def save_draft_builder(self, dataset_id: str, state: dict[str, Any]) -> None:
+        path = self.draft_builder_path(dataset_id)
+        path.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+
+    def load_draft_builder(self, dataset_id: str) -> dict[str, Any] | None:
+        path = self.draft_builder_path(dataset_id)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def clear_draft_builder(self, dataset_id: str) -> None:
+        path = self.draft_builder_path(dataset_id)
+        if path.exists():
+            path.unlink()
+
     def save_model(
         self,
         *,
@@ -262,6 +291,7 @@ class WorkspaceStore:
         predictions: pl.DataFrame,
         parent_model_id: str | None = None,
         model_id: str | None = None,
+        replace_existing: bool = False,
     ) -> ModelRecord:
         mid = model_id or uuid.uuid4().hex[:12]
         m_dir = self.model_dir(mid)
@@ -275,6 +305,17 @@ class WorkspaceStore:
         predictions.write_parquet(self.model_predictions_path(mid))
 
         now = _utc_now_iso()
+        # Preserve created_at on overwrite when possible
+        created_at = now
+        if replace_existing:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT created_at FROM models WHERE id = ?", (mid,)
+                ).fetchone()
+                if row is not None:
+                    created_at = str(row["created_at"])
+                conn.execute("DELETE FROM models WHERE id = ?", (mid,))
+
         record = ModelRecord(
             id=mid,
             dataset_id=dataset_id,
@@ -290,7 +331,7 @@ class WorkspaceStore:
             warnings=warnings,
             fit_time_ms=fit_time_ms,
             parent_model_id=parent_model_id,
-            created_at=now,
+            created_at=created_at,
         )
         with self._connect() as conn:
             conn.execute(
@@ -320,6 +361,77 @@ class WorkspaceStore:
                     record.created_at,
                 ),
             )
+        return record
+
+    def unique_model_name(
+        self,
+        dataset_id: str,
+        name: str,
+        *,
+        exclude_id: str | None = None,
+    ) -> str:
+        """Return name, or «name (1)», «name (2)», … if already taken in the dataset."""
+        base = name.strip() or "Modelo"
+        taken = {
+            m.name
+            for m in self.list_models(dataset_id=dataset_id)
+            if not self.is_draft_id(m.id) and m.id != exclude_id
+        }
+        if base not in taken:
+            return base
+        idx = 1
+        while f"{base} ({idx})" in taken:
+            idx += 1
+        return f"{base} ({idx})"
+
+    def promote_draft(
+        self,
+        *,
+        dataset_id: str,
+        name: str,
+        description: str = "",
+        overwrite_model_id: str | None = None,
+        parent_model_id: str | None = None,
+    ) -> ModelRecord:
+        """Copy fitted draft artifacts into a permanent (or overwritten) model.
+
+        Removes the fitted draft and builder state afterward so the UI returns
+        to «criar rascunho» (intercept-only until the user adds predictors).
+        """
+        draft_id = self.draft_model_id(dataset_id)
+        draft = self.get_model(draft_id)
+        artifact = self.load_model_artifact(draft_id)
+        predictions = self.scan_predictions(draft_id).collect()
+        target_id = overwrite_model_id or uuid.uuid4().hex[:12]
+        final_name = (
+            name.strip()
+            if overwrite_model_id
+            else self.unique_model_name(dataset_id, name)
+        )
+        record = self.save_model(
+            dataset_id=dataset_id,
+            name=final_name,
+            description=description,
+            family=draft.family,
+            link=draft.link,
+            target=draft.target,
+            exposure=draft.exposure,
+            weight=draft.weight,
+            spec=draft.spec,
+            metrics=draft.metrics,
+            warnings=draft.warnings,
+            fit_time_ms=draft.fit_time_ms,
+            artifact=artifact,
+            predictions=predictions,
+            parent_model_id=parent_model_id if parent_model_id is not None else draft.parent_model_id,
+            model_id=target_id,
+            replace_existing=overwrite_model_id is not None,
+        )
+        try:
+            self.delete_model(draft_id)
+        except FileNotFoundError:
+            pass
+        self.clear_draft_builder(dataset_id)
         return record
 
     def _row_to_model_record(self, row: sqlite3.Row) -> ModelRecord:
@@ -353,7 +465,11 @@ class WorkspaceStore:
                 rows = conn.execute(
                     "SELECT * FROM models ORDER BY created_at DESC"
                 ).fetchall()
-        return [self._row_to_model_record(r) for r in rows]
+        records = [self._row_to_model_record(r) for r in rows]
+        # Draft first (if present), then other models by created_at desc (already ordered)
+        drafts = [m for m in records if self.is_draft_id(m.id)]
+        saved = [m for m in records if not self.is_draft_id(m.id)]
+        return drafts + saved
 
     def get_model(self, model_id: str) -> ModelRecord:
         with self._connect() as conn:
