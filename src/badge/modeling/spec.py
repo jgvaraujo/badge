@@ -6,8 +6,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from badge.modeling.transforms import TransformSpec
-
 FamilyType = Literal["poisson", "gamma", "tweedie", "binomial", "gaussian"]
 LinkType = Literal["auto", "log", "identity", "logit"]
 TermType = Literal["categorical", "ordinal", "linear"]
@@ -19,7 +17,6 @@ class TermSpec(BaseModel):
     column: str
     term_type: TermType
     base_level: str | None = None
-    transform: TransformSpec | None = None
 
 
 class InteractionSpec(BaseModel):

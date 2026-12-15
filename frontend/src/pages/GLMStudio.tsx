@@ -26,8 +26,6 @@ import type {
   OneWayDiagnosticResponse,
   TermSpec,
   TermType,
-  TransformKind,
-  TransformSpec,
   ValidationIssue,
 } from "../types";
 
@@ -35,6 +33,8 @@ interface GLMStudioProps {
   activeDatasetId: string | null;
   onGoToData: () => void;
   settings: AppSettings;
+  /** Bumps when Data Studio persists schema so term defaults refresh. */
+  schemaEpoch?: number;
 }
 
 const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
@@ -56,11 +56,32 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   sample_n_rows: 15000,
 };
 
-function defaultTransform(): TransformSpec {
-  return { kind: "none", degree: 2, expression: null };
+/** Map Data Studio semantic_type → GLM term_type. Data Studio is the source of truth. */
+function termTypeFromSemantic(semanticType: string): TermType {
+  if (semanticType === "integer" || semanticType === "float") return "linear";
+  if (semanticType === "ordinal") return "ordinal";
+  return "categorical";
 }
 
-export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioProps) {
+function semanticLabel(semanticType: string): string {
+  switch (semanticType) {
+    case "integer":
+      return "Inteira";
+    case "float":
+      return "Float";
+    case "ordinal":
+      return "Ordinal";
+    default:
+      return "Categórica";
+  }
+}
+
+export function GLMStudio({
+  activeDatasetId,
+  onGoToData,
+  settings,
+  schemaEpoch = 0,
+}: GLMStudioProps) {
   const cfg = settings ?? DEFAULT_SETTINGS_FALLBACK;
   const [datasetDetail, setDatasetDetail] = useState<DatasetDetail | null>(null);
   const [models, setModels] = useState<ModelRecord[]>([]);
@@ -181,20 +202,10 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
         const initialTerms: Record<string, TermSpec> = {};
         for (const col of cols) {
           if (col.role === "feature") {
-            const canLinear = Boolean(col.can_be_linear);
-            const termType: TermType =
-              col.semantic_type === "categorical"
-                ? "categorical"
-                : col.semantic_type === "ordinal"
-                  ? "ordinal"
-                  : canLinear
-                    ? "linear"
-                    : "categorical";
             initialTerms[col.name] = {
               column: col.name,
-              term_type: termType,
+              term_type: termTypeFromSemantic(col.semantic_type),
               base_level: null,
-              transform: defaultTransform(),
             };
           }
         }
@@ -219,7 +230,7 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
     return () => {
       cancelled = true;
     };
-  }, [activeDatasetId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeDatasetId, schemaEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!activeModelDetail || !selectedVar) {
@@ -271,15 +282,9 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
 
   const buildSpec = (): ModelSpec | null => {
     if (!activeDatasetId || !target) return null;
-    const terms = Object.values(selectedTerms)
-      .filter((t) => t.column !== target && t.column !== exposure && t.column !== weight)
-      .map((t) => ({
-        ...t,
-        transform:
-          t.term_type === "linear" && t.transform && t.transform.kind !== "none"
-            ? t.transform
-            : null,
-      }));
+    const terms = Object.values(selectedTerms).filter(
+      (t) => t.column !== target && t.column !== exposure && t.column !== weight
+    );
     return {
       dataset_id: activeDatasetId,
       name: modelName.trim() || `GLM ${models.length + 1}`,
@@ -333,18 +338,12 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
     if (!spec) return;
     setFitting(true);
     setError(null);
+    clearValidationFeedback();
     try {
-      const issues = await api.validateModel(spec);
-      setValidationIssues(issues);
-      if (issues.some((i) => i.severity === "error")) {
-        setValidationBannerTone("error");
-        setValidationBanner("Treino bloqueado: há erros de validação. Corrija os itens abaixo.");
-        setFitting(false);
-        return;
-      }
       const preserved = selectedVar;
       const res = await api.fitModel(spec);
       setActiveModelDetail(res);
+      setValidationIssues(res.model.warnings ?? []);
       const updatedList = await api.listModels(activeDatasetId!);
       setModels(updatedList);
       setModelName(`GLM ${updatedList.length + 1}`);
@@ -376,26 +375,17 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
     }
   };
 
-  const toggleTerm = (colName: string, semanticType: string, canLinear: boolean) => {
+  const toggleTerm = (colName: string, semanticType: string) => {
     clearValidationFeedback();
     setSelectedTerms((prev) => {
       const next = { ...prev };
       if (next[colName]) {
         delete next[colName];
       } else {
-        const termType: TermType =
-          semanticType === "categorical"
-            ? "categorical"
-            : semanticType === "ordinal"
-              ? "ordinal"
-              : canLinear
-                ? "linear"
-                : "categorical";
         next[colName] = {
           column: colName,
-          term_type: termType,
+          term_type: termTypeFromSemantic(semanticType),
           base_level: null,
-          transform: defaultTransform(),
         };
       }
       return next;
@@ -674,7 +664,7 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
                 <button
                   type="button"
                   onClick={handleValidate}
-                  title="Verifica se target, exposição e preditores estão prontos para o ajuste (domínio, nulos, linearidade, transformações)."
+                  title="Verifica se target, exposição e preditores estão prontos para o ajuste (domínio, nulos, linearidade)."
                   className="text-[11px] font-medium text-indigo-600 hover:underline"
                 >
                   Validar dados
@@ -698,12 +688,17 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
               <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/70 p-2">
                 {candidateFeatures.map((col) => {
                   const activeTerm = selectedTerms[col.name];
-                  const canLinear = Boolean(canBeLinearMap[col.name]);
+                  const isNumericSemantic =
+                    col.semantic_type === "integer" || col.semantic_type === "float";
+                  const canLinear =
+                    isNumericSemantic || Boolean(canBeLinearMap[col.name]);
                   const isCat =
                     activeTerm &&
                     (activeTerm.term_type === "categorical" || activeTerm.term_type === "ordinal");
-                  const isLinear = activeTerm?.term_type === "linear";
                   const lvlData = levelsCache[col.name];
+                  // Never hide the currently selected option (avoids HTML select falling back to Categ.)
+                  const showLinear =
+                    canLinear || activeTerm?.term_type === "linear";
                   return (
                     <div
                       key={col.name}
@@ -714,12 +709,18 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
                           <input
                             type="checkbox"
                             checked={Boolean(activeTerm)}
-                            onChange={() =>
-                              toggleTerm(col.name, col.semantic_type, canLinear)
-                            }
+                            onChange={() => toggleTerm(col.name, col.semantic_type)}
                             className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                           />
-                          <span className="truncate font-medium text-slate-800">{col.name}</span>
+                          <span className="min-w-0 truncate font-medium text-slate-800">
+                            {col.name}
+                          </span>
+                          <span
+                            className="shrink-0 text-[10px] text-slate-400"
+                            title="Tipo no Data Studio"
+                          >
+                            {semanticLabel(col.semantic_type)}
+                          </span>
                         </label>
                         {activeTerm ? (
                           <select
@@ -733,10 +734,6 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
                                 [col.name]: {
                                   ...prev[col.name],
                                   term_type: nextType,
-                                  transform:
-                                    nextType === "linear"
-                                      ? prev[col.name].transform ?? defaultTransform()
-                                      : defaultTransform(),
                                 },
                               }));
                             }}
@@ -744,10 +741,16 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
                           >
                             <option value="categorical">Categ.</option>
                             <option value="ordinal">Ordinal</option>
-                            {canLinear && <option value="linear">Linear</option>}
+                            {showLinear && <option value="linear">Linear</option>}
                           </select>
                         ) : (
-                          <span className="text-[10px] text-slate-400">{col.semantic_type}</span>
+                          <span className="text-[10px] font-medium text-slate-500">
+                            {termTypeFromSemantic(col.semantic_type) === "linear"
+                              ? "Linear"
+                              : termTypeFromSemantic(col.semantic_type) === "ordinal"
+                                ? "Ordinal"
+                                : "Categ."}
+                          </span>
                         )}
                       </div>
 
@@ -775,86 +778,6 @@ export function GLMStudio({ activeDatasetId, onGoToData, settings }: GLMStudioPr
                               </option>
                             ))}
                           </select>
-                        </div>
-                      )}
-
-                      {isLinear && (
-                        <div className="mt-1.5 space-y-1 pl-5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10px] text-slate-500">Transformação:</span>
-                            <select
-                              value={activeTerm.transform?.kind ?? "none"}
-                              onChange={(e) => {
-                                clearValidationFeedback();
-                                const kind = e.target.value as TransformKind;
-                                setSelectedTerms((prev) => ({
-                                  ...prev,
-                                  [col.name]: {
-                                    ...prev[col.name],
-                                    transform: {
-                                      kind,
-                                      degree: kind === "poly" ? prev[col.name].transform?.degree ?? 2 : 2,
-                                      expression:
-                                        kind === "manual"
-                                          ? prev[col.name].transform?.expression ?? "log(x)"
-                                          : null,
-                                    },
-                                  },
-                                }));
-                              }}
-                              className="max-w-[150px] rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-700"
-                            >
-                              <option value="none">Nenhuma</option>
-                              <option value="log">log(x)</option>
-                              <option value="log1p">log1p(x)</option>
-                              <option value="sqrt">sqrt(x)</option>
-                              <option value="poly">Polinômio</option>
-                              <option value="manual">Manual</option>
-                            </select>
-                          </div>
-                          {activeTerm.transform?.kind === "poly" && (
-                            <select
-                              value={activeTerm.transform.degree ?? 2}
-                              onChange={(e) =>
-                                setSelectedTerms((prev) => ({
-                                  ...prev,
-                                  [col.name]: {
-                                    ...prev[col.name],
-                                    transform: {
-                                      ...(prev[col.name].transform ?? defaultTransform()),
-                                      kind: "poly",
-                                      degree: Number(e.target.value),
-                                    },
-                                  },
-                                }))
-                              }
-                              className="w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px]"
-                            >
-                              <option value={2}>Grau 2</option>
-                              <option value={3}>Grau 3</option>
-                            </select>
-                          )}
-                          {activeTerm.transform?.kind === "manual" && (
-                            <input
-                              type="text"
-                              value={activeTerm.transform.expression ?? ""}
-                              onChange={(e) =>
-                                setSelectedTerms((prev) => ({
-                                  ...prev,
-                                  [col.name]: {
-                                    ...prev[col.name],
-                                    transform: {
-                                      kind: "manual",
-                                      degree: 2,
-                                      expression: e.target.value,
-                                    },
-                                  },
-                                }))
-                              }
-                              placeholder="ex: log(x+1) ou x**2"
-                              className="w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-mono"
-                            />
-                          )}
                         </div>
                       )}
                     </div>

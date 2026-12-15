@@ -135,38 +135,46 @@ def test_full_api_workflow(tmp_path: Path) -> None:
     assert bad.status_code == 200
     assert any(i["code"] == "non_numeric_linear" for i in bad.json())
 
-    # Fit with log transform
-    fit_tr = client.post(
+    # Fit simple linear continuous term
+    fit_lin = client.post(
         "/api/models/fit",
         json={
             "dataset_id": ds_id,
-            "name": "Log Age",
+            "name": "Linear Age",
             "family": "poisson",
             "link": "auto",
             "target": "claim_count",
             "exposure": "exposure",
             "terms": [
-                {
-                    "column": "vehicle_value",
-                    "term_type": "linear",
-                    "transform": {"kind": "log"},
-                },
+                {"column": "vehicle_value", "term_type": "linear"},
                 {"column": "region", "term_type": "categorical"},
             ],
             "standardize_numeric": True,
         },
     )
-    assert fit_tr.status_code == 200
-    mid_tr = fit_tr.json()["model"]["id"]
-    ow_tr = client.post(
+    assert fit_lin.status_code == 200
+    mid_lin = fit_lin.json()["model"]["id"]
+    ow_lin = client.post(
         "/api/diagnostics/one-way",
-        json={"model_id": mid_tr, "variable": "vehicle_value"},
+        json={"model_id": mid_lin, "variable": "vehicle_value"},
     )
-    assert ow_tr.status_code == 200
-    assert ow_tr.json()["is_modeled"] is True
+    assert ow_lin.status_code == 200
+    assert ow_lin.json()["is_modeled"] is True
+
+    # Schema PUT heals can_be_linear for integer/float
+    detail = client.get(f"/api/datasets/{ds_id}").json()
+    cols = detail["schema"]["columns"]
+    for col in cols:
+        if col["name"] == "driver_age":
+            col["can_be_linear"] = False
+            col["semantic_type"] = "integer"
+    healed = client.put(f"/api/datasets/{ds_id}/schema", json={"columns": cols})
+    assert healed.status_code == 200
+    age_col = next(c for c in healed.json()["columns"] if c["name"] == "driver_age")
+    assert age_col["can_be_linear"] is True
 
     # Delete model & dataset cleanly
     assert client.delete(f"/api/models/{model_id}").status_code == 200
-    assert client.delete(f"/api/models/{mid_tr}").status_code == 200
+    assert client.delete(f"/api/models/{mid_lin}").status_code == 200
     assert client.delete(f"/api/datasets/{ds_id}").status_code == 200
     assert client.get("/api/datasets").json() == []

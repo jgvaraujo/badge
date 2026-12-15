@@ -5,17 +5,12 @@ from __future__ import annotations
 import math
 from typing import Any
 
-import numpy as np
 import polars as pl
+from scipy import stats as scipy_stats
 
 from badge.data.banding import assign_display_bands
 from badge.data.profiler import column_can_be_linear
 from badge.data.schema import DatasetSchema, DisplayBandingSpec
-from badge.modeling.transforms import (
-    TransformSpec,
-    evaluate_transform_effect,
-    evaluate_transform_effect_se,
-)
 from badge.storage.workspace import WorkspaceStore
 
 
@@ -34,14 +29,10 @@ def _inv_link(eta: float, link: str) -> float:
 def _compute_base_eta(artifact: dict[str, Any]) -> float:
     """Linear predictor when all categoricals are at base and continuous features at ref_value."""
     param_table = artifact.get("parameter_table", [])
-    intercept = 0.0
     for row in param_table:
         if row["term"] == "(Intercept)":
-            intercept = float(row["beta"])
-            break
-    # Continuous contributions at ref_value are zero by construction
-    # (effect is defined relative to portfolio reference).
-    return intercept
+            return float(row["beta"])
+    return 0.0
 
 
 def compute_one_way_diagnostic(
@@ -66,7 +57,9 @@ def compute_one_way_diagnostic(
     resolved_link = str(artifact.get("resolved_link", model_rec.link))
     is_multiplicative = resolved_link in {"log", "logit"}
 
-    needed_cols = list(dict.fromkeys(c for c in [variable, target_col, exposure_col, weight_col] if c))
+    needed_cols = list(
+        dict.fromkeys(c for c in [variable, target_col, exposure_col, weight_col] if c)
+    )
     raw_df = store.read_dataset(model_rec.dataset_id, columns=needed_cols)
     preds_df = store.scan_predictions(model_id).select(["fitted_mu", "linear_pred"]).collect()
 
@@ -83,28 +76,22 @@ def compute_one_way_diagnostic(
         df = df.with_columns(pl.col(denom_col).cast(pl.Float64).alias("_denom"))
         denom_col = "_denom"
 
-    # Spec / term metadata
     spec_terms = artifact.get("spec", {}).get("terms", [])
     matched_term = next((t for t in spec_terms if t["column"] == variable), None)
     is_modeled = matched_term is not None
     term_type = matched_term["term_type"] if matched_term else None
-    term_info: dict[str, Any] = artifact.get("term_info", {}).get(variable, {})
     numeric_scalers: dict[str, dict[str, float]] = artifact.get("numeric_scalers", {})
-    term_covariances: dict[str, list[list[float]]] = artifact.get("term_covariances", {})
 
-    # Can compute continuous effects if term is linear OR column is numerically castable
     can_linear = bool(col_schema.can_be_linear) or column_can_be_linear(df[variable])
     is_linear_term = is_modeled and term_type == "linear"
     use_numeric_x = is_linear_term or (
         col_schema.semantic_type in {"integer", "float"} or can_linear
     )
 
-    # For linear terms on ordinal/string-numeric columns, ensure display banding exists
     banding_for_display = banding_override or col_schema.display_banding
     if use_numeric_x and banding_for_display is None:
         banding_for_display = DisplayBandingSpec(strategy="exposure_quantile", n_bins=10)
 
-    # Temporarily treat as numeric for banding when linear on castable ordinal
     effective_schema = col_schema
     if is_linear_term and col_schema.semantic_type not in {"integer", "float"} and can_linear:
         effective_schema = col_schema.model_copy(
@@ -113,7 +100,6 @@ def compute_one_way_diagnostic(
                 "display_banding": banding_for_display,
             }
         )
-        # Cast variable to float for banding aggregations
         df = df.with_columns(pl.col(variable).cast(pl.Float64, strict=False).alias(variable))
 
     banded_df, _ordered_labels, cuts = assign_display_bands(
@@ -146,9 +132,7 @@ def compute_one_way_diagnostic(
         )
 
     grouped = (
-        banded_df.group_by(["_band_idx", "_band_label"])
-        .agg(agg_exprs)
-        .sort("_band_idx")
+        banded_df.group_by(["_band_idx", "_band_label"]).agg(agg_exprs).sort("_band_idx")
     )
 
     total_exposure = float(grouped["exposure"].sum()) or 1.0
@@ -159,39 +143,16 @@ def compute_one_way_diagnostic(
     var_params = [row for row in param_table if row["term"] == variable]
     base_levels: dict[str, str] = artifact.get("base_levels", {})
     eta_base_all = _compute_base_eta(artifact)
-
     param_by_level = {str(r["level"]): r for r in var_params}
-
-    # Transform / linear coefficient vectors
-    transform_raw = term_info.get("transform") if term_info else None
-    transform = TransformSpec.model_validate(transform_raw) if transform_raw else None
-    orig_betas = list(term_info.get("orig_betas") or [])
-    orig_ses = list(term_info.get("orig_ses") or [])
-    bases_meta = list(term_info.get("bases") or [])
-    shifts = [float(b["shift"]) for b in bases_meta] if bases_meta else [0.0]
-    scales = [float(b["scale"]) for b in bases_meta] if bases_meta else [1.0]
-    ref_value = float(term_info["ref_value"]) if term_info and "ref_value" in term_info else (
+    linear_param = next((r for r in var_params if r["term_type"] == "linear"), None)
+    ref_value = (
         float(numeric_scalers[variable]["ref_value"]) if variable in numeric_scalers else None
     )
-    cov_block = None
-    if variable in term_covariances:
-        cov_block = np.asarray(term_covariances[variable], dtype=np.float64)
-
-    # Fallback for simple linear without term_info (older artifacts)
-    if is_linear_term and not orig_betas and var_params:
-        linear_rows = [r for r in var_params if r["term_type"] == "linear"]
-        orig_betas = [float(r["beta"]) for r in linear_rows]
-        orig_ses = [float(r["se"]) if r["se"] is not None else None for r in linear_rows]
-        shifts = [0.0] * len(orig_betas)
-        scales = [1.0] * len(orig_betas)
-
-    from scipy import stats as scipy_stats
 
     alpha = 1.0 - float(confidence_level)
     z = float(scipy_stats.norm.ppf(1.0 - alpha / 2.0))
 
     points: list[dict[str, Any]] = []
-
     for row in grouped.iter_rows(named=True):
         label = str(row["_band_label"])
         exp_val = float(row["exposure"])
@@ -216,24 +177,18 @@ def compute_one_way_diagnostic(
                     beta_val = float(p["beta"])
                     se_val = float(p["se"]) if p["se"] is not None else None
                     is_base = bool(p["is_base"])
-            elif is_linear_term and x_mean is not None and ref_value is not None and orig_betas:
-                beta_val = evaluate_transform_effect(
-                    x_mean=x_mean,
-                    transform=transform,
-                    betas=orig_betas,
-                    shifts=shifts,
-                    scales=scales,
-                    ref_value=ref_value,
-                )
-                se_val = evaluate_transform_effect_se(
-                    x_mean=x_mean,
-                    transform=transform,
-                    betas=orig_betas,
-                    cov=cov_block,
-                    shifts=shifts,
-                    scales=scales,
-                    ref_value=ref_value,
-                    se_fallback=orig_ses,
+            elif (
+                is_linear_term
+                and linear_param is not None
+                and x_mean is not None
+                and ref_value is not None
+            ):
+                dx = x_mean - ref_value
+                beta_val = float(linear_param["beta"]) * dx
+                se_val = (
+                    float(linear_param["se"]) * abs(dx)
+                    if linear_param["se"] is not None
+                    else None
                 )
 
         relativity: float | None = None
@@ -321,7 +276,6 @@ def compute_one_way_diagnostic(
         "points": points,
         "factor_table": var_params,
         "confidence_level": confidence_level,
-        "transform": transform_raw,
     }
 
 

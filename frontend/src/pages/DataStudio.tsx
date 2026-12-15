@@ -31,6 +31,19 @@ interface DataStudioProps {
   onDatasetsChanged: (selectId?: string) => Promise<void>;
   onGoToModeling: () => void;
   sampleNRows?: number;
+  /** Called after schema is persisted so GLM Studio can reload types. */
+  onSchemaSaved?: () => void;
+}
+
+function healColumnPatch(current: ColumnSchema, patch: Partial<ColumnSchema>): ColumnSchema {
+  const next = { ...current, ...patch };
+  if (next.semantic_type === "integer" || next.semantic_type === "float") {
+    next.can_be_linear = true;
+    if (!next.display_banding) {
+      next.display_banding = { strategy: "exposure_quantile", n_bins: 10, custom_cuts: null };
+    }
+  }
+  return next;
 }
 
 export function DataStudio({
@@ -40,6 +53,7 @@ export function DataStudio({
   onDatasetsChanged,
   onGoToModeling,
   sampleNRows = 15000,
+  onSchemaSaved,
 }: DataStudioProps) {
   const [detail, setDetail] = useState<DatasetDetail | null>(null);
   const [columns, setColumns] = useState<ColumnSchema[]>([]);
@@ -54,6 +68,18 @@ export function DataStudio({
   const [savedNotice, setSavedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const columnsRef = useRef(columns);
+  const dirtyRef = useRef(dirty);
+  const activeIdRef = useRef(activeDatasetId);
+  const onSchemaSavedRef = useRef(onSchemaSaved);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    columnsRef.current = columns;
+    dirtyRef.current = dirty;
+    activeIdRef.current = activeDatasetId;
+    onSchemaSavedRef.current = onSchemaSaved;
+  }, [columns, dirty, activeDatasetId, onSchemaSaved]);
 
   useEffect(() => {
     if (!activeDatasetId) {
@@ -126,17 +152,50 @@ export function DataStudio({
     selectedCol?.ordinal_order?.join(","),
   ]);
 
+  const persistSchema = async (cols: ColumnSchema[], datasetId: string) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await api.updateSchema(datasetId, cols);
+      setDirty(false);
+      dirtyRef.current = false;
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2500);
+      onSchemaSaved?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const scheduleAutoSave = (nextColumns: ColumnSchema[]) => {
+    if (!activeDatasetId) return;
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      persistSchema(nextColumns, activeDatasetId).catch(() => {});
+    }, 400);
+  };
+
+  // Flush pending schema edits when leaving Data Studio so GLM sees the latest types
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (dirtyRef.current && activeIdRef.current) {
+        void api.updateSchema(activeIdRef.current, columnsRef.current).then(() => {
+          onSchemaSavedRef.current?.();
+        });
+      }
+    };
+  }, []);
+
   const updateCol = (name: string, patch: Partial<ColumnSchema>) => {
-    setColumns((prev) =>
-      prev.map((c) => {
+    setDirty(true);
+    setSavedNotice(false);
+    setColumns((prev) => {
+      const nextColumns = prev.map((c) => {
         if (c.name !== name) return c;
-        const next = { ...c, ...patch };
-        if (
-          (next.semantic_type === "integer" || next.semantic_type === "float") &&
-          !next.display_banding
-        ) {
-          next.display_banding = { strategy: "exposure_quantile", n_bins: 10, custom_cuts: null };
-        }
+        const next = healColumnPatch(c, patch);
         if (next.semantic_type === "ordinal" && (!next.ordinal_order || next.ordinal_order.length === 0)) {
           const prof = profilesByName[name];
           if (prof) {
@@ -144,10 +203,10 @@ export function DataStudio({
           }
         }
         return next;
-      })
-    );
-    setDirty(true);
-    setSavedNotice(false);
+      });
+      scheduleAutoSave(nextColumns);
+      return nextColumns;
+    });
   };
 
   const handleUpload = async (file: File | undefined) => {
@@ -183,18 +242,8 @@ export function DataStudio({
 
   const handleSaveSchema = async () => {
     if (!activeDatasetId) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await api.updateSchema(activeDatasetId, columns);
-      setDirty(false);
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    await persistSchema(columns, activeDatasetId);
   };
 
   const handleDeleteDataset = async (id: string) => {

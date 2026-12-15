@@ -126,12 +126,19 @@ def update_dataset_schema(
             detail="Schema update must include the exact set of columns present in the raw dataset.",
         )
 
+    healed_columns = []
+    for col in payload.columns:
+        if col.semantic_type in {"integer", "float"} and not col.can_be_linear:
+            healed_columns.append(col.model_copy(update={"can_be_linear": True}))
+        else:
+            healed_columns.append(col)
+
     updated = DatasetSchema(
         dataset_id=existing.dataset_id,
         name=existing.name,
         n_rows=existing.n_rows,
         n_cols=existing.n_cols,
-        columns=payload.columns,
+        columns=healed_columns,
     )
     store.save_schema(updated)
     return updated

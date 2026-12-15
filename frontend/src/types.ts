@@ -95,19 +95,10 @@ export interface ColumnLevelsResponse {
   }[];
 }
 
-export type TransformKind = "none" | "log" | "log1p" | "sqrt" | "poly" | "manual";
-
-export interface TransformSpec {
-  kind: TransformKind;
-  degree?: number;
-  expression?: string | null;
-}
-
 export interface TermSpec {
   column: string;
   term_type: TermType;
   base_level?: string | null;
-  transform?: TransformSpec | null;
 }
 
 export type SignificanceCriterion = "pvalue" | "se_pct" | "combined";
@@ -266,5 +257,4 @@ export interface OneWayDiagnosticResponse {
   points: OneWayPoint[];
   factor_table: ParameterRow[];
   confidence_level?: number;
-  transform?: TransformSpec | null;
 }

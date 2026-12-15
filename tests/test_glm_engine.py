@@ -263,91 +263,55 @@ def test_ordinal_numeric_as_linear_one_way(tmp_path: Path) -> None:
     assert any(p.get("x_mean") is not None for p in ow["points"])
 
 
-def test_transforms_log_sqrt_poly_and_manual(tmp_path: Path) -> None:
-    from badge.modeling.transforms import (
-        TransformSpec,
-        apply_transform_bases,
-        check_transform_domain,
-        validate_manual_expression,
-    )
-
-    x = np.array([1.0, 2.0, 4.0, 8.0])
-    assert check_transform_domain("log", x) is None
-    assert check_transform_domain("log", np.array([0.0, 1.0])) is not None
-    assert check_transform_domain("sqrt", np.array([-1.0, 1.0])) is not None
-    assert check_transform_domain("log1p", np.array([-1.0, 0.0])) is not None
-
-    validate_manual_expression("log(x) + 1")
-    with pytest.raises(ValueError):
-        validate_manual_expression("__import__('os').system('x')")
-    with pytest.raises(ValueError):
-        validate_manual_expression("sin(x)")
-
-    bases_log = apply_transform_bases(x, TransformSpec(kind="log"))
-    assert len(bases_log) == 1
-    np.testing.assert_allclose(bases_log[0][1], np.log(x))
-
-    bases_poly = apply_transform_bases(x, TransformSpec(kind="poly", degree=3))
-    assert [s for s, _ in bases_poly] == ["poly_1", "poly_2", "poly_3"]
-
+def test_linear_fit_is_fast_and_has_numeric_scalers(tmp_path: Path) -> None:
     store = WorkspaceStore(tmp_path)
     df = generate_motor_sample(n_rows=2_000, seed=21)
-    schema = infer_schema(df, dataset_id="ds_tr", name="TR")
-    store.save_dataset(df, name="TR", source_filename="tr.parquet", schema=schema)
+    schema = infer_schema(df, dataset_id="ds_fast", name="Fast")
+    store.save_dataset(df, name="Fast", source_filename="fast.parquet", schema=schema)
 
-    for kind, kwargs in [
-        ("log", {}),
-        ("sqrt", {}),
-        ("poly", {"degree": 2}),
-        ("poly", {"degree": 3}),
-        ("manual", {"expression": "log(x)"}),
-    ]:
-        spec = ModelSpec(
-            dataset_id="ds_tr",
-            name=f"Tr {kind}",
-            family="poisson",
-            target="claim_count",
-            exposure="exposure",
-            terms=[
-                TermSpec(
-                    column="vehicle_value",
-                    term_type="linear",
-                    transform=TransformSpec(kind=kind, **kwargs),  # type: ignore[arg-type]
-                ),
-                TermSpec(column="region", term_type="categorical"),
-            ],
-        )
-        issues = validate_model_spec(df, schema, spec)
-        assert not any(i.severity == "error" for i in issues), issues
-        metrics, art, preds, _, ms = fit_glm_model(df, schema, spec)
-        assert metrics["deviance"] > 0
-        # Transform metadata persisted for One-Way
-        vv_info = art["term_info"]["vehicle_value"]
-        assert vv_info.get("transform") is not None
-        assert vv_info["transform"]["kind"] == kind
+    spec = ModelSpec(
+        dataset_id="ds_fast",
+        name="Fast Linear",
+        family="poisson",
+        target="claim_count",
+        exposure="exposure",
+        terms=[
+            TermSpec(column="vehicle_value", term_type="linear"),
+            TermSpec(column="driver_age", term_type="linear"),
+            TermSpec(column="region", term_type="categorical"),
+        ],
+    )
+    metrics, art, preds, _, ms = fit_glm_model(df, schema, spec)
+    assert metrics["deviance"] > 0
+    assert "vehicle_value" in art["numeric_scalers"]
+    assert "driver_age" in art["numeric_scalers"]
+    assert "term_covariances" not in art
+    assert "term_info" not in art
+    # Should remain snappy on a small sample (wall-clock budget is generous)
+    assert ms < 15_000
 
-        rec = store.save_model(
-            dataset_id="ds_tr",
-            name=f"Tr {kind}",
-            description="",
-            family="poisson",
-            link=art["resolved_link"],
-            target="claim_count",
-            exposure="exposure",
-            weight=None,
-            spec=spec.model_dump(),
-            metrics=metrics,
-            warnings=[],
-            fit_time_ms=ms,
-            artifact=art,
-            predictions=preds,
-        )
-        ow = compute_one_way_diagnostic(
-            store,
-            rec.id,
-            "vehicle_value",
-            banding_override=DisplayBandingSpec(strategy="equal_width", n_bins=5),
-        )
-        assert ow["is_modeled"] is True
-        assert all(p["x_mean"] is not None for p in ow["points"])
-        assert all(p["relativity"] is not None for p in ow["points"])
+    rec = store.save_model(
+        dataset_id="ds_fast",
+        name="Fast Linear",
+        description="",
+        family="poisson",
+        link=art["resolved_link"],
+        target="claim_count",
+        exposure="exposure",
+        weight=None,
+        spec=spec.model_dump(),
+        metrics=metrics,
+        warnings=[],
+        fit_time_ms=ms,
+        artifact=art,
+        predictions=preds,
+    )
+    ow = compute_one_way_diagnostic(
+        store,
+        rec.id,
+        "vehicle_value",
+        banding_override=DisplayBandingSpec(strategy="equal_width", n_bins=5),
+    )
+    assert ow["is_modeled"] is True
+    assert all(p["x_mean"] is not None for p in ow["points"])
+    assert all(p["relativity"] is not None for p in ow["points"])

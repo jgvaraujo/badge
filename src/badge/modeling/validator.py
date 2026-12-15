@@ -10,7 +10,6 @@ from pydantic import BaseModel
 from badge.data.profiler import column_can_be_linear
 from badge.data.schema import DatasetSchema
 from badge.modeling.spec import ModelSpec
-from badge.modeling.transforms import check_transform_domain
 
 
 class ValidationIssue(BaseModel):
@@ -242,27 +241,6 @@ def validate_model_spec(
                 )
             )
             continue
-
-        if (
-            term.term_type == "linear"
-            and term.transform is not None
-            and term.transform.is_active()
-        ):
-            x_arr = col.cast(pl.Float64, strict=False).drop_nulls().to_numpy()
-            domain_err = check_transform_domain(
-                term.transform.kind,
-                x_arr,
-                expression=term.transform.expression,
-            )
-            if domain_err:
-                issues.append(
-                    ValidationIssue(
-                        severity="error",
-                        column=term.column,
-                        code="invalid_transform",
-                        message=f"Transform on '{term.column}': {domain_err}",
-                    )
-                )
 
         if n_unique <= 1:
             issues.append(

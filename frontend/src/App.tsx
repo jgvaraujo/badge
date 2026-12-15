@@ -51,6 +51,7 @@ export function App() {
   const [activeDatasetId, setActiveDatasetId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [schemaEpoch, setSchemaEpoch] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const navigate = (next: ActiveModule) => {
@@ -220,12 +221,14 @@ export function App() {
             onDatasetsChanged={refreshDatasets}
             onGoToModeling={() => navigate("modeling")}
             sampleNRows={settings.sample_n_rows}
+            onSchemaSaved={() => setSchemaEpoch((n) => n + 1)}
           />
         ) : module === "modeling" ? (
           <GLMStudio
             activeDatasetId={activeDatasetId}
             onGoToData={() => navigate("data")}
             settings={settings}
+            schemaEpoch={schemaEpoch}
           />
         ) : (
           <SettingsPage />
