@@ -97,6 +97,7 @@ def test_full_api_workflow(tmp_path: Path) -> None:
     assert get_s.status_code == 200
     body = get_s.json()
     assert body["sample_n_rows"] == 15000
+    assert body["notification_toast_seconds"] == 5
     assert body["workspace_path"]
     assert "pvalue" == body["significance_criterion"]
 
@@ -107,16 +108,19 @@ def test_full_api_workflow(tmp_path: Path) -> None:
             "sample_n_rows": 5000,
             "confidence_level": 0.99,
             "p_insignificant": 0.15,
+            "notification_toast_seconds": 8,
         },
     )
     assert put_s.status_code == 200
     assert put_s.json()["sample_n_rows"] == 5000
     assert put_s.json()["confidence_level"] == 0.99
+    assert put_s.json()["notification_toast_seconds"] == 8
     assert (tmp_path / "workspace_settings.json").exists()
 
     get_s2 = client.get("/api/settings")
     assert get_s2.json()["sample_n_rows"] == 5000
     assert get_s2.json()["p_insignificant"] == 0.15
+    assert get_s2.json()["notification_toast_seconds"] == 8
 
     # Reject non-numeric linear via validate endpoint
     bad = client.post(

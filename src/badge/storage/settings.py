@@ -40,6 +40,9 @@ class AppSettings(BaseModel):
     # Sample dataset
     sample_n_rows: int = Field(default=15_000, ge=500, le=200_000)
 
+    # Notifications
+    notification_toast_seconds: int = Field(default=5, ge=1, le=60)
+
     def confidence_z(self) -> float:
         """Two-sided normal quantile for the configured confidence level."""
         from scipy import stats

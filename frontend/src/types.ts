@@ -120,6 +120,8 @@ export interface AppSettings {
   show_one_way_table: boolean;
   show_beta_table: boolean;
   sample_n_rows: number;
+  /** Seconds temporary toast pop-ups remain visible */
+  notification_toast_seconds: number;
   /** Read-only workspace root returned by GET /api/settings */
   workspace_path?: string;
 }

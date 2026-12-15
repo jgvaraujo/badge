@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { BetasPanel } from "../components/FactorTable";
+import { useNotifications } from "../components/NotificationCenter";
 import { OneWayChart } from "../components/OneWayChart";
 import { VariableSelector, type VariableOption } from "../components/VariableSelector";
 import type {
@@ -54,6 +55,7 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   show_one_way_table: true,
   show_beta_table: true,
   sample_n_rows: 15000,
+  notification_toast_seconds: 5,
 };
 
 /** Map Data Studio semantic_type → GLM term_type. Data Studio is the source of truth. */
@@ -102,11 +104,8 @@ export function GLMStudio({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showBuilder, setShowBuilder] = useState(true);
 
+  const { notify } = useNotifications();
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
-  const [validationBanner, setValidationBanner] = useState<string | null>(null);
-  const [validationBannerTone, setValidationBannerTone] = useState<"ok" | "warn" | "error" | null>(
-    null
-  );
   const [fitting, setFitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -171,8 +170,6 @@ export function GLMStudio({
     let cancelled = false;
     setError(null);
     setLevelsCache({});
-    setValidationBanner(null);
-    setValidationBannerTone(null);
     setValidationIssues([]);
 
     Promise.all([api.getDataset(activeDatasetId), api.listModels(activeDatasetId)])
@@ -276,8 +273,8 @@ export function GLMStudio({
   }, [datasetDetail, target, exposure, weight]);
 
   const clearValidationFeedback = () => {
-    setValidationBanner(null);
-    setValidationBannerTone(null);
+    // Spec changes clear the issue list; toast history stays in the notification center
+    setValidationIssues([]);
   };
 
   const buildSpec = (): ModelSpec | null => {
@@ -313,23 +310,24 @@ export function GLMStudio({
       const nErr = issues.filter((i) => i.severity === "error").length;
       const nWarn = issues.filter((i) => i.severity === "warning").length;
       if (nErr === 0 && nWarn === 0) {
-        setValidationBannerTone("ok");
-        setValidationBanner(
-          "Validação concluída: nenhum erro ou alerta. O modelo está pronto para treinar."
-        );
+        notify("Validação concluída: nenhum erro ou alerta. O modelo está pronto para treinar.", {
+          tone: "ok",
+        });
       } else if (nErr > 0) {
-        setValidationBannerTone("error");
-        setValidationBanner(
-          `Validação encontrou ${nErr} erro(s) bloqueante(s)${nWarn ? ` e ${nWarn} alerta(s)` : ""}. Corrija antes de treinar.`
+        notify(
+          `Validação encontrou ${nErr} erro(s) bloqueante(s)${nWarn ? ` e ${nWarn} alerta(s)` : ""}. Corrija antes de treinar.`,
+          { tone: "error" }
         );
       } else {
-        setValidationBannerTone("warn");
-        setValidationBanner(
-          `Validação OK para treino, com ${nWarn} alerta(s) (níveis finos, nulos, etc.). Revise abaixo.`
+        notify(
+          `Validação OK para treino, com ${nWarn} alerta(s) (níveis finos, nulos, etc.). Revise abaixo.`,
+          { tone: "warn" }
         );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      notify(msg, { tone: "error" });
     }
   };
 
@@ -348,10 +346,11 @@ export function GLMStudio({
       setModels(updatedList);
       setModelName(`GLM ${updatedList.length + 1}`);
       setSelectedVar(pickPreservedVar(preserved, res, datasetDetail));
-      setValidationBannerTone("ok");
-      setValidationBanner("Modelo treinado e salvo com sucesso.");
+      notify("Modelo treinado e salvo com sucesso.", { tone: "ok" });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      notify(msg, { tone: "error" });
     } finally {
       setFitting(false);
     }
@@ -670,20 +669,6 @@ export function GLMStudio({
                   Validar dados
                 </button>
               </div>
-
-              {validationBanner && (
-                <div
-                  className={`mb-2 rounded-lg px-2.5 py-2 text-[11px] ${
-                    validationBannerTone === "ok"
-                      ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200"
-                      : validationBannerTone === "error"
-                        ? "bg-red-50 text-red-700 ring-1 ring-red-200"
-                        : "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
-                  }`}
-                >
-                  {validationBanner}
-                </div>
-              )}
 
               <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/70 p-2">
                 {candidateFeatures.map((col) => {

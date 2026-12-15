@@ -20,6 +20,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   show_one_way_table: true,
   show_beta_table: true,
   sample_n_rows: 15000,
+  notification_toast_seconds: 5,
 };
 
 export function SettingsPage() {
@@ -288,6 +289,29 @@ export function SettingsPage() {
             Exibir tabela de Betas ao abrir modelo
           </label>
         </div>
+      </section>
+
+      {/* Notifications */}
+      <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+        <h2 className="text-sm font-bold text-slate-900">Notificações</h2>
+        <label className="block text-xs">
+          <span className="mb-1 block font-semibold text-slate-600">
+            Duração do pop-up temporário (segundos)
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={60}
+            step={1}
+            value={settings.notification_toast_seconds}
+            onChange={(e) => patch("notification_toast_seconds", Number(e.target.value))}
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 tabular-nums sm:w-32"
+          />
+          <span className="mt-1 block text-[11px] text-slate-500">
+            Mensagens como “Validar dados” aparecem no canto superior direito e somem após este tempo.
+            O histórico permanece na central de notificações.
+          </span>
+        </label>
       </section>
 
       {/* Workspace & Sample */}
