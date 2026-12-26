@@ -1,14 +1,37 @@
 import { useMemo, useState } from "react";
-import { SlidersHorizontal, Table2 } from "lucide-react";
+import { RotateCcw, SlidersHorizontal, Table2 } from "lucide-react";
 import { PlotlyChart } from "./PlotlyChart";
 import type { BandingStrategy, DisplayBandingSpec, OneWayDiagnosticResponse } from "../types";
 
-type ScaleMode = "response" | "relativity" | "linear_predictor";
+type ScaleMode = "response" | "relativity" | "linear_predictor" | "link";
+
+/** Map a response-scale mean onto the canonical domain of the GLM link. */
+function toLinkDomain(value: number | null | undefined, link: string | null): number | null {
+  if (value === null || value === undefined || !Number.isFinite(value)) return null;
+  if (link === "log") {
+    // Exponential / Poisson / Gamma / Tweedie: g(μ) = log(μ). Non-positive means are undefined.
+    return value > 0 ? Math.log(value) : null;
+  }
+  if (link === "logit") {
+    // Binomial: g(μ) = log(μ / (1-μ)). Band rates of 0 or 1 are undefined.
+    if (value <= 0 || value >= 1) return null;
+    return Math.log(value / (1 - value));
+  }
+  // Identity (Gaussian) and unknown links leave μ unchanged.
+  return value;
+}
+
+function linkScaleTitle(link: string | null): string {
+  if (link === "log") return "Escala do Link · log(μ)";
+  if (link === "logit") return "Escala do Link · logit(μ)";
+  return "Escala do Link · μ";
+}
 
 interface OneWayChartProps {
   diagnostic: OneWayDiagnosticResponse;
   loading?: boolean;
   onBandingChange?: (banding: DisplayBandingSpec) => void;
+  onBandingReset?: () => void;
   confidenceLevel?: number;
   /** Initial visibility of the tabular One-Way view under the chart. */
   showTableInitially?: boolean;
@@ -47,6 +70,7 @@ export function OneWayChart({
   diagnostic,
   loading = false,
   onBandingChange,
+  onBandingReset,
   confidenceLevel = 0.95,
   showTableInitially = false,
 }: OneWayChartProps) {
@@ -66,7 +90,7 @@ export function OneWayChart({
     diagnostic.display_banding?.custom_cuts?.join(", ") ?? ""
   );
 
-  const currentVarKey = `${diagnostic.model_id}:${diagnostic.variable}`;
+  const currentVarKey = `${diagnostic.model_id}:${diagnostic.variable}:${diagnostic.display_banding?.strategy ?? ""}:${diagnostic.display_banding?.n_bins ?? ""}:${diagnostic.display_banding?.custom_cuts?.join(",") ?? ""}`;
   const [lastKey, setLastKey] = useState(currentVarKey);
   if (lastKey !== currentVarKey) {
     setLastKey(currentVarKey);
@@ -74,6 +98,9 @@ export function OneWayChart({
     setNBins(diagnostic.display_banding?.n_bins ?? 10);
     setCustomCutsText(diagnostic.display_banding?.custom_cuts?.join(", ") ?? "");
     if (!diagnostic.is_modeled && scale === "linear_predictor") {
+      setScale("response");
+    }
+    if (!diagnostic.link && scale === "link") {
       setScale("response");
     }
   }
@@ -96,6 +123,8 @@ export function OneWayChart({
     const x = pts.map((p) => p.label);
     const dataTraces: Record<string, unknown>[] = [];
     const showBand = showSe && showEffect;
+    const toY = (value: number | null | undefined): number | null =>
+      scale === "link" ? toLinkDomain(value, diagnostic.link) : (value ?? null);
 
     if (showExposure) {
       dataTraces.push({
@@ -115,14 +144,14 @@ export function OneWayChart({
       });
     }
 
-    if (scale === "response") {
+    if (scale === "response" || scale === "link") {
       if (showBand && diagnostic.is_modeled && pts.some((p) => p.model_base_high !== null)) {
         dataTraces.push({
           type: "scatter",
           mode: "lines",
           name: "IC (Base)",
           x,
-          y: pts.map((p) => p.model_base_high),
+          y: pts.map((p) => toY(p.model_base_high)),
           line: { width: 0 },
           showlegend: false,
           hoverinfo: "skip",
@@ -132,7 +161,7 @@ export function OneWayChart({
           mode: "lines",
           name: "Desvio Padrão (±SE)",
           x,
-          y: pts.map((p) => p.model_base_low),
+          y: pts.map((p) => toY(p.model_base_low)),
           fill: "tonexty",
           fillcolor: "rgba(16, 185, 129, 0.16)",
           line: { width: 0 },
@@ -145,7 +174,7 @@ export function OneWayChart({
           mode: "lines+markers",
           name: "Efeito na Base",
           x,
-          y: pts.map((p) => p.model_base),
+          y: pts.map((p) => toY(p.model_base)),
           line: { color: "#059669", width: 2.4 },
           marker: { size: 7, symbol: "diamond", color: "#059669" },
           hovertemplate: "Efeito Base: %{y:.5f}<extra></extra>",
@@ -158,7 +187,7 @@ export function OneWayChart({
           mode: "lines+markers",
           name: "Estimado Médio",
           x,
-          y: pts.map((p) => p.fitted_avg),
+          y: pts.map((p) => toY(p.fitted_avg)),
           line: { color: "#2563eb", width: 2.5, dash: "dash" },
           marker: { size: 7, symbol: "square", color: "#2563eb" },
           hovertemplate: "Estimado Médio: %{y:.5f}<extra></extra>",
@@ -170,7 +199,7 @@ export function OneWayChart({
           mode: "lines+markers",
           name: "Observado",
           x,
-          y: pts.map((p) => p.observed),
+          y: pts.map((p) => toY(p.observed)),
           line: { color: "#dc2626", width: 2.6 },
           marker: { size: 8, symbol: "circle", color: "#dc2626" },
           customdata: pts.map((p) => p.actual_to_expected),
@@ -275,11 +304,13 @@ export function OneWayChart({
     const yTitle =
       scale === "response"
         ? "Média (Escala da Resposta)"
-        : scale === "relativity"
-          ? diagnostic.is_multiplicative
-            ? "Relatividade exp(β) · Base = 1.0"
-            : "Efeito Relativo"
-          : "Preditor Linear (β)";
+        : scale === "link"
+          ? linkScaleTitle(diagnostic.link)
+          : scale === "relativity"
+            ? diagnostic.is_multiplicative
+              ? "Relatividade exp(β) · Base = 1.0"
+              : "Efeito Relativo"
+            : "Preditor Linear (β)";
 
     const shapes: Record<string, unknown>[] = [];
     if (scale === "relativity") {
@@ -387,12 +418,16 @@ export function OneWayChart({
               ["response", "Obs vs Est"],
               ["relativity", "Relatividade"],
               ["linear_predictor", "Preditor Linear (β)"],
+              ["link", "Escala do Link"],
             ] as const
           ).map(([key, label]) => (
             <button
               key={key}
               type="button"
-              disabled={key === "linear_predictor" && !diagnostic.is_modeled}
+              disabled={
+                (key === "linear_predictor" && !diagnostic.is_modeled) ||
+                (key === "link" && !diagnostic.link)
+              }
               onClick={() => setScale(key)}
               className={`rounded-md px-2.5 py-1 transition disabled:opacity-40 ${
                 scale === key
@@ -509,6 +544,16 @@ export function OneWayChart({
                   Aplicar
                 </button>
               </div>
+            )}
+            {onBandingReset && (
+              <button
+                type="button"
+                onClick={onBandingReset}
+                title="Restaurar faixas padrão desta variável"
+                className="rounded-md p-1 text-slate-500 ring-1 ring-slate-200 hover:bg-white hover:text-slate-800"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
             )}
           </div>
         )}

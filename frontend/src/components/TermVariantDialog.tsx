@@ -97,11 +97,24 @@ export function TermVariantDialog({
     return [...buckets.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   }, [effectiveGroup]);
 
+  const resolvedGroupMap = (): Record<string, string> => {
+    const map: Record<string, string> = { ...groupMap };
+    for (const l of levelList) {
+      map[l.level] = groupMap[l.level] ?? map[l.level] ?? l.level;
+    }
+    if (selectedLevels.length >= 2) {
+      const name = mergeName.trim() || selectedLevels.join("+");
+      for (const lvl of selectedLevels) map[lvl] = name;
+    }
+    return map;
+  };
+
   const buildTransform = (): TransformSpec => {
     const clip_min = clipMin === "" ? null : Number(clipMin);
     const clip_max = clipMax === "" ? null : Number(clipMax);
     if (!isNumeric) {
-      const remapped = Object.entries(effectiveGroup).some(([k, v]) => k !== v);
+      const map = resolvedGroupMap();
+      const remapped = Object.entries(map).some(([k, v]) => k !== v);
       if (!remapped) {
         return identityTransform();
       }
@@ -110,7 +123,7 @@ export function TermVariantDialog({
         degree: 2,
         clip_min: null,
         clip_max: null,
-        group_map: { ...effectiveGroup },
+        group_map: { ...map },
         expression: null,
       };
     }
@@ -130,6 +143,10 @@ export function TermVariantDialog({
   const handleSave = () => {
     if (isNumeric && kind === "manual" && !expression.trim()) {
       setError("Informe uma expressão em x (ex.: log(x + 1) + 2).");
+      return;
+    }
+    if (!isNumeric && levelsLoading) {
+      setError("Aguarde o carregamento dos níveis para salvar o agrupamento.");
       return;
     }
     const transform = buildTransform();
@@ -262,6 +279,8 @@ export function TermVariantDialog({
                   >
                     <option value={2}>2</option>
                     <option value={3}>3</option>
+                    <option value={4}>4</option>
+                    <option value={5}>5</option>
                   </select>
                 </div>
               )}

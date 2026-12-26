@@ -277,6 +277,8 @@ export interface ModelDetailResponse {
 
 export interface DraftBuilderState {
   modelName: string;
+  /** Label shown for the draft in the model list. */
+  draftLabel?: string;
   family: FamilyType;
   link: LinkType;
   tweediePower: number;

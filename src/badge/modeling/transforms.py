@@ -50,7 +50,7 @@ class TransformSpec(BaseModel):
     """Per-variant transform applied during GLM design-matrix construction."""
 
     kind: TransformKind = "identity"
-    degree: int = Field(default=2, ge=2, le=3)
+    degree: int = Field(default=2, ge=2, le=5)
     clip_min: float | None = None
     clip_max: float | None = None
     group_map: dict[str, str] | None = None
@@ -66,8 +66,8 @@ class TransformSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_kind_fields(self) -> TransformSpec:
-        if self.kind == "poly" and self.degree not in {2, 3}:
-            raise ValueError("Polynomial degree must be 2 or 3.")
+        if self.kind == "poly" and self.degree not in {2, 3, 4, 5}:
+            raise ValueError("Polynomial degree must be between 2 and 5.")
         if self.kind == "group" and not self.group_map:
             raise ValueError("Group transforms require a non-empty group_map.")
         if self.kind == "manual" and not self.expression:
@@ -89,7 +89,15 @@ class TransformSpec(BaseModel):
                 return "clip"
             return "identity"
         if self.kind == "poly":
-            return f"poly{self.degree}"
+            return f"x^{self.degree}"
+        if self.kind == "log":
+            return "log(x)"
+        if self.kind == "log1p":
+            return "log1p(x)"
+        if self.kind == "sqrt":
+            return "sqrt(x)"
+        if self.kind == "clip":
+            return "clip(x)"
         if self.kind == "group":
             n = len(set((self.group_map or {}).values()))
             return f"group({n})"
@@ -217,7 +225,9 @@ def apply_transform_bases(
     if kind == "sqrt":
         return [("sqrt", np.sqrt(clipped))]
     if kind == "poly":
-        return [(f"poly_{p}", np.power(clipped, p)) for p in range(1, transform.degree + 1)]
+        # Only the requested power enters the model (x^p), not the lower-order terms.
+        p = int(transform.degree)
+        return [(f"poly_{p}", np.power(clipped, p))]
     if kind == "manual":
         assert transform.expression is not None
         return [("manual", evaluate_manual_expression(transform.expression, clipped))]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import uuid
@@ -383,6 +384,25 @@ class WorkspaceStore:
         while f"{base} ({idx})" in taken:
             idx += 1
         return f"{base} ({idx})"
+
+    def next_default_model_name(self, dataset_id: str) -> str:
+        """Return the next «Modelo n» name for this dataset (n is incremental)."""
+        max_n = 0
+        pattern = re.compile(r"^Modelo\s+(\d+)$", re.IGNORECASE)
+        for model in self.list_models(dataset_id=dataset_id):
+            if self.is_draft_id(model.id):
+                continue
+            match = pattern.fullmatch(model.name.strip())
+            if match:
+                max_n = max(max_n, int(match.group(1)))
+        return f"Modelo {max_n + 1}"
+
+    def resolve_saved_model_name(self, dataset_id: str, name: str) -> str:
+        """Map the default draft label «Rascunho» to an incremental «Modelo n»."""
+        trimmed = name.strip()
+        if not trimmed or trimmed == "Rascunho":
+            return self.next_default_model_name(dataset_id)
+        return trimmed
 
     def promote_draft(
         self,

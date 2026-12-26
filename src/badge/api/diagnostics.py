@@ -22,6 +22,8 @@ class OneWayRequest(BaseModel):
     model_id: str
     variable: str
     banding: DisplayBandingSpec | None = None
+    variant_id: str | None = None
+    transform: dict[str, Any] | None = None
 
 
 class OneWayUnivariateRequest(BaseModel):
@@ -31,6 +33,9 @@ class OneWayUnivariateRequest(BaseModel):
     exposure: str | None = None
     weight: str | None = None
     banding: DisplayBandingSpec | None = None
+    variant_id: str | None = None
+    transform: dict[str, Any] | None = None
+    variant_label: str | None = None
 
 
 @router.post("/one-way")
@@ -46,6 +51,8 @@ def one_way_diagnostic(request: Request, payload: OneWayRequest) -> dict[str, An
             variable=payload.variable,
             banding_override=payload.banding,
             confidence_level=settings.confidence_level,
+            variant_id=payload.variant_id,
+            transform_override=payload.transform,
         )
     except (FileNotFoundError, KeyError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -70,6 +77,9 @@ def one_way_univariate(request: Request, payload: OneWayUnivariateRequest) -> di
             weight=payload.weight,
             banding_override=payload.banding,
             confidence_level=settings.confidence_level,
+            variant_id=payload.variant_id,
+            transform_override=payload.transform,
+            variant_label=payload.variant_label,
         )
     except (FileNotFoundError, KeyError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

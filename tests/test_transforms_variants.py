@@ -30,9 +30,11 @@ def test_transform_bases_poly_and_log() -> None:
     x = np.array([1.0, 2.0, 4.0])
     poly = TransformSpec(kind="poly", degree=2)
     bases = apply_transform_bases(x, poly)
-    assert [s for s, _ in bases] == ["poly_1", "poly_2"]
-    assert np.allclose(bases[0][1], x)
-    assert np.allclose(bases[1][1], x**2)
+    assert [s for s, _ in bases] == ["poly_2"]
+    assert np.allclose(bases[0][1], x**2)
+    assert poly.display_label() == "x^2"
+    assert TransformSpec(kind="log").display_label() == "log(x)"
+    assert TransformSpec(kind="sqrt").display_label() == "sqrt(x)"
 
     log_t = TransformSpec(kind="log")
     assert check_transform_domain(log_t, np.array([0.0, 1.0])) is not None
@@ -144,7 +146,9 @@ def test_fit_with_poly_and_log_variants() -> None:
     vv_rows = [r for r in artifact["parameter_table"] if r.get("source_column") == "vehicle_value"]
     age_rows = [r for r in artifact["parameter_table"] if r.get("source_column") == "driver_age"]
     assert len(vv_rows) >= 2  # basic + log
-    assert len(age_rows) >= 2  # poly_1 + poly_2
+    assert len(age_rows) == 1  # only x^2
+    assert any("poly_2" in str(r.get("level", "")) for r in age_rows)
+    assert not any("poly_1" in str(r.get("level", "")) for r in age_rows)
     assert not any(i.severity == "error" for i in issues)
 
 
@@ -183,6 +187,69 @@ def test_fit_with_categorical_grouping() -> None:
     }
     assert "G1" in region_levels
     assert not any(i.severity == "error" for i in issues)
+
+
+def test_one_way_grouped_variant_shows_grouped_levels(tmp_path: Path) -> None:
+    from badge.diagnostics.one_way import compute_one_way_diagnostic
+    from badge.storage.workspace import WorkspaceStore
+
+    store = WorkspaceStore(tmp_path)
+    df = generate_motor_sample(n_rows=1_500, seed=3)
+    schema = infer_schema(df, dataset_id="ds_grp", name="Grouped")
+    store.save_dataset(df, name="Grouped", source_filename="motor.parquet", schema=schema)
+    regions = sorted(df["region"].unique().to_list())
+    group_map = {regions[0]: "G1", regions[1]: "G1"}
+    for r in regions[2:]:
+        group_map[r] = r
+
+    spec = ModelSpec(
+        dataset_id="ds_grp",
+        name="Grouped Region",
+        family="poisson",
+        target="claim_count",
+        exposure="exposure",
+        terms=[
+            TermSpec(
+                column="region",
+                term_type="categorical",
+                variant_id="grp1",
+                label="G1",
+                transform=TransformSpec(kind="group", group_map=group_map),
+            ),
+            TermSpec(column="driver_age", term_type="linear"),
+        ],
+    )
+    metrics, artifact, preds, issues, ms = fit_glm_model(df, schema, spec)
+    rec = store.save_model(
+        dataset_id="ds_grp",
+        name="Grouped Region",
+        description="",
+        family="poisson",
+        link=artifact["resolved_link"],
+        target="claim_count",
+        exposure="exposure",
+        weight=None,
+        spec=spec.model_dump(),
+        metrics=metrics,
+        warnings=[w.model_dump() for w in issues if w.severity == "warning"],
+        fit_time_ms=ms,
+        artifact=artifact,
+        predictions=preds,
+    )
+    ow = compute_one_way_diagnostic(
+        store,
+        rec.id,
+        "region",
+        variant_id="grp1",
+        transform_override=spec.terms[0].transform.model_dump(),
+    )
+    labels = {p["label"] for p in ow["points"]}
+    assert "G1" in labels
+    assert regions[0] not in labels
+    assert regions[1] not in labels
+    g1 = next(p for p in ow["points"] if p["label"] == "G1")
+    assert g1["beta"] is not None
+    assert ow["is_modeled"] is True
 
 
 def test_missing_policy_error_blocks_fit() -> None:

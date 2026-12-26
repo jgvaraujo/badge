@@ -16,6 +16,7 @@ interface VariableTermGroupProps {
   semanticType: string;
   expanded: boolean;
   selectedForOneWay: boolean;
+  selectedVariantId?: string | null;
   disabled?: boolean;
   reorderMode?: boolean;
   selectedForReorder?: boolean;
@@ -25,6 +26,7 @@ interface VariableTermGroupProps {
   onToggleRoot: () => void;
   onToggleVariant: (variantId: string) => void;
   onClickName: () => void;
+  onClickVariant?: (variantId: string) => void;
   onOpenSettings: () => void;
   onEditVariant: (variantId: string) => void;
   onAddVariant: () => void;
@@ -43,6 +45,7 @@ export function VariableTermGroup({
   semanticType,
   expanded,
   selectedForOneWay,
+  selectedVariantId = null,
   disabled = false,
   reorderMode = false,
   selectedForReorder = false,
@@ -52,6 +55,7 @@ export function VariableTermGroup({
   onToggleRoot,
   onToggleVariant,
   onClickName,
+  onClickVariant,
   onOpenSettings,
   onEditVariant,
   onAddVariant,
@@ -126,7 +130,7 @@ export function VariableTermGroup({
   return (
     <div
       className={`rounded-md text-xs ring-1 ${
-        selectedForOneWay
+        selectedForOneWay && !selectedVariantId
           ? "bg-indigo-50/40 ring-indigo-300"
           : checked
             ? "bg-indigo-50/30 ring-indigo-200"
@@ -191,7 +195,12 @@ export function VariableTermGroup({
       {expanded && (
         <div className="space-y-1 border-t border-slate-100 px-2 py-1.5 pl-8">
           {config.variants.map((v) => (
-            <div key={v.id} className="flex items-center gap-2 py-0.5">
+            <div
+              key={v.id}
+              className={`flex items-center gap-2 rounded px-1 py-0.5 ${
+                selectedVariantId === v.id ? "bg-indigo-50 ring-1 ring-indigo-200" : ""
+              }`}
+            >
               <input
                 type="checkbox"
                 checked={v.included && config.enabled}
@@ -199,12 +208,17 @@ export function VariableTermGroup({
                 onChange={() => onToggleVariant(v.id)}
                 className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 disabled:opacity-40"
               />
-              <span className="min-w-0 flex-1 truncate text-slate-700">
+              <button
+                type="button"
+                onClick={() => onClickVariant?.(v.id)}
+                className="min-w-0 flex-1 truncate text-left text-slate-700 hover:text-indigo-700 hover:underline"
+                title="Abrir One-Way desta variante"
+              >
                 {v.label}
                 <span className="ml-1 text-[10px] text-slate-400">
                   ({transformSummary(v)})
                 </span>
-              </span>
+              </button>
               <button
                 type="button"
                 onClick={() => onEditVariant(v.id)}

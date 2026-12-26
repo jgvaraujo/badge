@@ -11,6 +11,7 @@ import type {
   ModelRecord,
   ModelSpec,
   OneWayDiagnosticResponse,
+  TransformSpec,
   ValidationIssue,
 } from "./types";
 
@@ -171,12 +172,19 @@ export const api = {
   oneWayDiagnostic(
     modelId: string,
     variable: string,
-    banding?: DisplayBandingSpec | null
+    banding?: DisplayBandingSpec | null,
+    variant?: { variant_id: string; transform?: TransformSpec | null } | null
   ): Promise<OneWayDiagnosticResponse> {
     return request<OneWayDiagnosticResponse>("/api/diagnostics/one-way", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model_id: modelId, variable, banding: banding ?? null }),
+      body: JSON.stringify({
+        model_id: modelId,
+        variable,
+        banding: banding ?? null,
+        variant_id: variant?.variant_id ?? null,
+        transform: variant?.transform ?? null,
+      }),
     });
   },
 
@@ -187,6 +195,9 @@ export const api = {
     exposure?: string | null;
     weight?: string | null;
     banding?: DisplayBandingSpec | null;
+    variant_id?: string | null;
+    transform?: TransformSpec | null;
+    variant_label?: string | null;
   }): Promise<OneWayDiagnosticResponse> {
     return request<OneWayDiagnosticResponse>("/api/diagnostics/one-way-univariate", {
       method: "POST",
@@ -198,6 +209,9 @@ export const api = {
         exposure: payload.exposure ?? null,
         weight: payload.weight ?? null,
         banding: payload.banding ?? null,
+        variant_id: payload.variant_id ?? null,
+        transform: payload.transform ?? null,
+        variant_label: payload.variant_label ?? null,
       }),
     });
   },

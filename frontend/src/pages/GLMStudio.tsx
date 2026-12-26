@@ -63,6 +63,7 @@ import type {
   ModelSpec,
   OneWayDiagnosticResponse,
   TermVariant,
+  TransformSpec,
   ValidationIssue,
   VariableModelingConfig,
 } from "../types";
@@ -95,6 +96,76 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   notification_toast_seconds: 5,
 };
 
+function isDefaultDraftName(name: string): boolean {
+  const trimmed = name.trim();
+  return !trimmed || trimmed === "Rascunho";
+}
+
+function nextModeloName(models: ModelRecord[]): string {
+  let maxN = 0;
+  const pattern = /^Modelo\s+(\d+)$/i;
+  for (const model of models) {
+    if (model.id.startsWith("draft__")) continue;
+    const match = model.name.trim().match(pattern);
+    if (!match) continue;
+    const n = Number(match[1]);
+    if (Number.isFinite(n)) maxN = Math.max(maxN, n);
+  }
+  return `Modelo ${maxN + 1}`;
+}
+
+function resolveSavedModelName(name: string, models: ModelRecord[]): string {
+  return isDefaultDraftName(name) ? nextModeloName(models) : name.trim();
+}
+
+function oneWayBandingKey(datasetId: string): string {
+  return `badge:oneWayBanding:${datasetId}`;
+}
+
+function loadOneWayBanding(datasetId: string): Record<string, DisplayBandingSpec> {
+  try {
+    const raw = localStorage.getItem(oneWayBandingKey(datasetId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, DisplayBandingSpec>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistOneWayBanding(
+  datasetId: string,
+  bandingByVar: Record<string, DisplayBandingSpec>
+): void {
+  try {
+    localStorage.setItem(oneWayBandingKey(datasetId), JSON.stringify(bandingByVar));
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function oneWayViewKey(column: string, variantId: string | null | undefined): string {
+  return variantId ? `${column}::${variantId}` : column;
+}
+
+interface OneWayVariantView {
+  column: string;
+  id: string;
+  label: string;
+  transform: TransformSpec;
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
 export function GLMStudio({
   activeDatasetId,
   onGoToData,
@@ -107,6 +178,11 @@ export function GLMStudio({
   const [activeModelDetail, setActiveModelDetail] = useState<ModelDetailResponse | null>(null);
 
   const [modelName, setModelName] = useState("Poisson Freq v1");
+  const [draftLabel, setDraftLabel] = useState("Rascunho");
+  const [editingDraftName, setEditingDraftName] = useState(false);
+  const [draftNameInput, setDraftNameInput] = useState("");
+  const draftLabelRef = useRef("Rascunho");
+  draftLabelRef.current = draftLabel;
   const [family, setFamily] = useState<FamilyType>(cfg.default_family);
   const [link, setLink] = useState<LinkType>(cfg.default_link);
   const [tweediePower, setTweediePower] = useState(1.5);
@@ -150,8 +226,13 @@ export function GLMStudio({
   const [error, setError] = useState<string | null>(null);
 
   const [selectedVar, setSelectedVar] = useState<string | null>(null);
+  const [selectedVariant, setSelectedVariant] = useState<OneWayVariantView | null>(null);
   const [diagnostic, setDiagnostic] = useState<OneWayDiagnosticResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
+  const [bandingByVar, setBandingByVar] = useState<Record<string, DisplayBandingSpec>>({});
+  const bandingByVarRef = useRef<Record<string, DisplayBandingSpec>>({});
+  bandingByVarRef.current = bandingByVar;
+  const pendingStructureAfterEdit = useRef(false);
   const oneWaySectionRef = useRef<HTMLDivElement | null>(null);
   const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipNextDraftSave = useRef(false);
@@ -228,7 +309,7 @@ export function GLMStudio({
       setStandardizeNumeric(detail.model.spec.standardize_numeric);
       setRobustSe(detail.model.spec.robust_se);
       setAlpha(detail.model.spec.alpha);
-      setModelName(draft ? "Rascunho" : detail.model.name);
+      setModelName(draft ? draftLabelRef.current : detail.model.name);
       setTweediePower(detail.model.spec.tweedie_power ?? 1.5);
     },
     []
@@ -237,7 +318,10 @@ export function GLMStudio({
   const applyDraftBuilderState = useCallback(
     (state: DraftBuilderState, ds: DatasetDetail) => {
       skipNextDraftSave.current = true;
-      setModelName(state.modelName);
+      const restoredDraft =
+        (state.draftLabel || state.modelName || "Rascunho").trim() || "Rascunho";
+      setDraftLabel(restoredDraft);
+      setModelName(state.modelName || restoredDraft);
       setFamily(state.family);
       setLink(state.link);
       setTweediePower(state.tweediePower);
@@ -267,6 +351,7 @@ export function GLMStudio({
   const buildDraftBuilderState = useCallback((): DraftBuilderState => {
     return {
       modelName,
+      draftLabel,
       family,
       link,
       tweediePower,
@@ -283,6 +368,7 @@ export function GLMStudio({
     };
   }, [
     modelName,
+    draftLabel,
     family,
     link,
     tweediePower,
@@ -370,7 +456,7 @@ export function GLMStudio({
         if (draft) {
           setEditingSourceId(null);
           setEditingSourceName(null);
-          setModelName("Rascunho");
+          setModelName(draftLabelRef.current);
         } else {
           setEditingSourceId(null);
           setEditingSourceName(null);
@@ -401,6 +487,10 @@ export function GLMStudio({
         setHasFittedDraft(false);
         setShowBuilder(true);
         setDraftDirty(true);
+        if (pendingStructureAfterEdit.current) {
+          pendingStructureAfterEdit.current = false;
+          setShowStructureDialog(true);
+        }
         setSelectedVar((prev) => pickPreservedVar(prev, detail, datasetDetail));
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -469,7 +559,10 @@ export function GLMStudio({
         setTarget(defaultTarget);
         setExposure(defaultExp);
         setWeight(defaultW);
-        setModelName(`GLM ${savedModels.length + 1}`);
+        setModelName("Rascunho");
+        setDraftLabel("Rascunho");
+        setEditingDraftName(false);
+        setBandingByVar(loadOneWayBanding(activeDatasetId!));
         setFamily(cfg.default_family);
         setLink(cfg.default_link);
         setStandardizeNumeric(cfg.default_standardize_numeric);
@@ -498,6 +591,7 @@ export function GLMStudio({
         setReorderVarId(null);
         setReorderModelId(null);
         setSelectedVar(null);
+        setSelectedVariant(null);
 
         // Restore draft builder + optional fitted draft; otherwise show latest saved model (view-only)
         Promise.all([
@@ -505,12 +599,17 @@ export function GLMStudio({
           api.getDraft(activeDatasetId!).catch(() => null),
         ]).then(([builderRes, draftDetail]) => {
           if (cancelled) return;
+          let restoredDraftName = "Rascunho";
           if (builderRes.state) {
-            applyDraftBuilderState(builderRes.state as DraftBuilderState, ds);
+            const state = builderRes.state as DraftBuilderState;
+            applyDraftBuilderState(state, ds);
+            restoredDraftName =
+              (state.draftLabel || state.modelName || "Rascunho").trim() || "Rascunho";
           }
           if (draftDetail) {
             setActiveModelDetail(draftDetail);
             setHasFittedDraft(true);
+            setModelName(restoredDraftName);
             setSelectedVar((prev) => pickPreservedVar(prev, draftDetail, ds));
           } else if (savedModels.length > 0) {
             api.getModel(savedModels[0].id).then((detail) => {
@@ -540,14 +639,39 @@ export function GLMStudio({
     }
     let cancelled = false;
     setDiagLoading(true);
+    const variantView =
+      selectedVariant && selectedVariant.column === selectedVar ? selectedVariant : null;
+    const cfgVariant = variantView
+      ? variableConfigs[selectedVar]?.variants.find((v) => v.id === variantView.id)
+      : undefined;
+    const variantPayload = variantView
+      ? {
+          variant_id: variantView.id,
+          transform: cfgVariant?.transform ?? variantView.transform,
+          label: cfgVariant?.label ?? variantView.label,
+        }
+      : null;
+    const savedBanding =
+      bandingByVarRef.current[oneWayViewKey(selectedVar, variantPayload?.variant_id)] ?? null;
     const request = activeModelDetail
-      ? api.oneWayDiagnostic(activeModelDetail.model.id, selectedVar)
+      ? api.oneWayDiagnostic(
+          activeModelDetail.model.id,
+          selectedVar,
+          savedBanding,
+          variantPayload
+            ? { variant_id: variantPayload.variant_id, transform: variantPayload.transform }
+            : null
+        )
       : api.oneWayUnivariate({
           dataset_id: activeDatasetId,
           variable: selectedVar,
           target,
           exposure: exposure || null,
           weight: weight || null,
+          banding: savedBanding,
+          variant_id: variantPayload?.variant_id ?? null,
+          transform: variantPayload?.transform ?? null,
+          variant_label: variantPayload?.label ?? null,
         });
     request
       .then((res) => {
@@ -565,18 +689,48 @@ export function GLMStudio({
   }, [
     activeModelDetail?.model.id,
     selectedVar,
+    selectedVariant,
+    variableConfigs,
     activeDatasetId,
     target,
     exposure,
     weight,
   ]);
 
+  const currentOneWayVariant = () => {
+    if (!selectedVar || !selectedVariant || selectedVariant.column !== selectedVar) {
+      return null;
+    }
+    const cfgVariant = variableConfigs[selectedVar]?.variants.find(
+      (v) => v.id === selectedVariant.id
+    );
+    return {
+      variant_id: selectedVariant.id,
+      transform: cfgVariant?.transform ?? selectedVariant.transform,
+      label: cfgVariant?.label ?? selectedVariant.label,
+    };
+  };
+
   const handleBandingChange = async (banding: DisplayBandingSpec) => {
     if (!selectedVar || !activeDatasetId || !target) return;
+    const variantPayload = currentOneWayVariant();
+    const bandingId = oneWayViewKey(selectedVar, variantPayload?.variant_id);
+    setBandingByVar((prev) => {
+      const next = { ...prev, [bandingId]: banding };
+      persistOneWayBanding(activeDatasetId, next);
+      return next;
+    });
     setDiagLoading(true);
     try {
       const res = activeModelDetail
-        ? await api.oneWayDiagnostic(activeModelDetail.model.id, selectedVar, banding)
+        ? await api.oneWayDiagnostic(
+            activeModelDetail.model.id,
+            selectedVar,
+            banding,
+            variantPayload
+              ? { variant_id: variantPayload.variant_id, transform: variantPayload.transform }
+              : null
+          )
         : await api.oneWayUnivariate({
             dataset_id: activeDatasetId,
             variable: selectedVar,
@@ -584,6 +738,48 @@ export function GLMStudio({
             exposure: exposure || null,
             weight: weight || null,
             banding,
+            variant_id: variantPayload?.variant_id ?? null,
+            transform: variantPayload?.transform ?? null,
+            variant_label: variantPayload?.label ?? null,
+          });
+      setDiagnostic(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
+  const handleBandingReset = async () => {
+    if (!selectedVar || !activeDatasetId || !target) return;
+    const variantPayload = currentOneWayVariant();
+    const bandingId = oneWayViewKey(selectedVar, variantPayload?.variant_id);
+    setBandingByVar((prev) => {
+      const next = { ...prev };
+      delete next[bandingId];
+      persistOneWayBanding(activeDatasetId, next);
+      return next;
+    });
+    setDiagLoading(true);
+    try {
+      const res = activeModelDetail
+        ? await api.oneWayDiagnostic(
+            activeModelDetail.model.id,
+            selectedVar,
+            null,
+            variantPayload
+              ? { variant_id: variantPayload.variant_id, transform: variantPayload.transform }
+              : null
+          )
+        : await api.oneWayUnivariate({
+            dataset_id: activeDatasetId,
+            variable: selectedVar,
+            target,
+            exposure: exposure || null,
+            weight: weight || null,
+            variant_id: variantPayload?.variant_id ?? null,
+            transform: variantPayload?.transform ?? null,
+            variant_label: variantPayload?.label ?? null,
           });
       setDiagnostic(res);
     } catch (err) {
@@ -631,10 +827,7 @@ export function GLMStudio({
     const terms = flattenIncludedTerms(variableConfigs, featureOrder).filter(
       (t) => t.column !== target && t.column !== exposure && t.column !== weight
     );
-    const saveName =
-      modelName.trim() && modelName.trim() !== "Rascunho"
-        ? modelName.trim()
-        : `GLM ${models.filter((m) => !isDraftModelId(m.id)).length + 1}`;
+    const saveName = isDefaultDraftName(draftLabel) ? "Rascunho" : draftLabel.trim();
     return {
       dataset_id: activeDatasetId,
       name: saveName,
@@ -659,8 +852,7 @@ export function GLMStudio({
     featureOrder,
     exposure,
     weight,
-    modelName,
-    models,
+    draftLabel,
     family,
     link,
     tweediePower,
@@ -755,9 +947,10 @@ export function GLMStudio({
     setError(null);
     try {
       const preservedVar = selectedVar;
+      const resolvedName = resolveSavedModelName(name, models);
       const res = await api.saveModel({
         dataset_id: activeDatasetId,
-        name,
+        name: resolvedName,
         mode,
         overwrite_model_id: mode === "overwrite" ? editingSourceId : null,
         parent_model_id: editingSourceId,
@@ -773,6 +966,8 @@ export function GLMStudio({
       setEditingSourceName(null);
       setHasFittedDraft(false);
       setDraftDirty(false);
+      setDraftLabel("Rascunho");
+      setEditingDraftName(false);
       skipNextDraftSave.current = true;
       // Select saved model so builder + charts hydrate like a list click.
       await openModel(res.model.id, preservedVar);
@@ -814,6 +1009,8 @@ export function GLMStudio({
       applyModelsWithOrder(updated.filter((m) => !isDraftModelId(m.id)));
       clearAllVariableSelections();
       setModelName("Rascunho");
+      setDraftLabel("Rascunho");
+      setEditingDraftName(false);
       setEditingSourceId(null);
       setEditingSourceName(null);
       setShowBuilder(true);
@@ -839,6 +1036,7 @@ export function GLMStudio({
               null;
         // Force One-Way reload even if the variable name is unchanged.
         setSelectedVar(null);
+        setSelectedVariant(null);
         setActiveModelDetail(res);
         setHasFittedDraft(true);
         setValidationIssues(res.model.warnings ?? []);
@@ -863,6 +1061,8 @@ export function GLMStudio({
   const startNewDraft = async () => {
     clearAllVariableSelections();
     setModelName("Rascunho");
+    setDraftLabel("Rascunho");
+    setEditingDraftName(false);
     setEditingSourceId(null);
     setEditingSourceName(null);
     setShowBuilder(true);
@@ -882,6 +1082,7 @@ export function GLMStudio({
       const firstFeat =
         datasetDetail?.schema.columns.find((c) => c.role === "feature")?.name ?? null;
       setSelectedVar(null);
+      setSelectedVariant(null);
       setActiveModelDetail(res);
       setHasFittedDraft(true);
       setValidationIssues(res.model.warnings ?? []);
@@ -1122,6 +1323,23 @@ export function GLMStudio({
 
   const selectVarForOneWay = (colName: string) => {
     setSelectedVar(colName);
+    setSelectedVariant(null);
+    setExpandedCols((prev) => ({ ...prev, [colName]: true }));
+    requestAnimationFrame(() => {
+      oneWaySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+
+  const selectVariantForOneWay = (colName: string, variantId: string) => {
+    const variant = variableConfigs[colName]?.variants.find((v) => v.id === variantId);
+    if (!variant) return;
+    setSelectedVar(colName);
+    setSelectedVariant({
+      column: colName,
+      id: variant.id,
+      label: variant.label,
+      transform: variant.transform,
+    });
     setExpandedCols((prev) => ({ ...prev, [colName]: true }));
     requestAnimationFrame(() => {
       oneWaySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1242,6 +1460,38 @@ export function GLMStudio({
       });
   }, [datasetDetail, activeModelDetail, modeledColumnSet, cfg, target, exposure, weight]);
 
+  const handleFitRef = useRef(handleFit);
+  handleFitRef.current = handleFit;
+  const variableOptionsRef = useRef(variableOptions);
+  variableOptionsRef.current = variableOptions;
+  const selectedVarRef = useRef(selectedVar);
+  selectedVarRef.current = selectedVar;
+  const fittingRef = useRef(fitting);
+  fittingRef.current = fitting;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "F8") {
+        e.preventDefault();
+        if (!fittingRef.current) void handleFitRef.current();
+        return;
+      }
+      if (!e.ctrlKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+      if (isTypingTarget(e.target)) return;
+      const names = variableOptionsRef.current.map((v) => v.name);
+      if (names.length === 0) return;
+      e.preventDefault();
+      const dir = e.key === "ArrowLeft" ? -1 : 1;
+      const current = selectedVarRef.current;
+      const idx = current ? names.indexOf(current) : -1;
+      const next = idx < 0 ? 0 : (idx + dir + names.length) % names.length;
+      setSelectedVar(names[next]);
+      setSelectedVariant(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   if (!activeDatasetId || !datasetDetail) {
     return (
       <div className="mx-auto max-w-2xl p-10">
@@ -1330,6 +1580,18 @@ export function GLMStudio({
 
   const hasDraftInList = models.some((m) => isDraftModelId(m.id));
 
+  const commitDraftName = (raw: string) => {
+    const next = isDefaultDraftName(raw) ? "Rascunho" : raw.trim();
+    setDraftLabel(next);
+    if (!viewingSavedOnly) setModelName(next);
+    setEditingDraftName(false);
+  };
+
+  const beginDraftNameEdit = () => {
+    setDraftNameInput(draftLabel);
+    setEditingDraftName(true);
+  };
+
   const draftActionButtons = (
     <div className="flex shrink-0 items-center gap-0.5">
       <button
@@ -1359,6 +1621,17 @@ export function GLMStudio({
         className="rounded-md bg-emerald-600 p-1.5 text-white hover:bg-emerald-700 disabled:opacity-50"
       >
         <Save className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        title="Estrutura do modelo"
+        onClick={(e) => {
+          e.stopPropagation();
+          setShowStructureDialog(true);
+        }}
+        className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+      >
+        <Settings className="h-3.5 w-3.5" />
       </button>
       <button
         type="button"
@@ -1493,7 +1766,7 @@ export function GLMStudio({
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-xs font-semibold text-slate-600">
-                            Rascunho
+                            {draftLabel}
                           </div>
                           <div className="text-[10px] text-slate-400">Fixado no topo</div>
                         </div>
@@ -1581,24 +1854,56 @@ export function GLMStudio({
                     }`}
                   >
                     <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => void openModel(m.id, selectedVar)}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <div
-                          className={`truncate text-xs font-semibold ${
-                            draft ? "text-slate-600" : "text-slate-900"
-                          }`}
+                      <div className="min-w-0 flex-1 text-left">
+                        {draft && editingDraftName ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            value={draftNameInput}
+                            aria-label="Nome do rascunho"
+                            onChange={(e) => setDraftNameInput(e.target.value)}
+                            onBlur={() => commitDraftName(draftNameInput)}
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitDraftName(draftNameInput);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingDraftName(false);
+                              }
+                            }}
+                            className="w-full rounded border border-indigo-300 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-800 outline-none ring-2 ring-indigo-100"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (draft) {
+                                beginDraftNameEdit();
+                                void openModel(m.id, selectedVar);
+                                return;
+                              }
+                              void openModel(m.id, selectedVar);
+                            }}
+                            className={`block w-full truncate text-left text-xs font-semibold ${
+                              draft ? "text-slate-600" : "text-slate-900"
+                            }`}
+                            title={draft ? "Clique para nomear o rascunho" : m.name}
+                          >
+                            {draft ? draftLabel : m.name}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void openModel(m.id, selectedVar)}
+                          className="mt-0.5 flex w-full items-center gap-2 text-left text-[11px] tabular-nums text-slate-500"
                         >
-                          {draft ? "Rascunho" : m.name}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-[11px] tabular-nums text-slate-500">
                           <span className="uppercase">{m.family}</span>
                           <span>·</span>
                           <span>Dev {m.metrics.deviance_explained_pct.toFixed(1)}%</span>
-                        </div>
-                      </button>
+                        </button>
+                      </div>
                       {draft ? (
                         draftActionButtons
                       ) : (
@@ -1610,6 +1915,25 @@ export function GLMStudio({
                             className="rounded p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-700"
                           >
                             <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Estrutura do modelo"
+                            onClick={() => {
+                              pendingStructureAfterEdit.current = true;
+                              if (
+                                editingSourceId === m.id ||
+                                (activeModelDetail?.model.id === m.id && !viewingSavedOnly)
+                              ) {
+                                pendingStructureAfterEdit.current = false;
+                                setShowStructureDialog(true);
+                                return;
+                              }
+                              void startEditingModel(m.id);
+                            }}
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800"
+                          >
+                            <Settings className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1652,37 +1976,14 @@ export function GLMStudio({
               />
             )}
             <div className="min-w-0 flex-1">
-              {viewingSavedOnly ? (
-                <div className="truncate text-sm font-semibold text-slate-800">
-                  {activeModelDetail?.model.name ?? modelName}
-                </div>
-              ) : (
-                <input
-                  type="text"
-                  value={modelName === "Rascunho" ? "" : modelName}
-                  placeholder="Clique para nomear…"
-                  onChange={(e) => {
-                    setModelName(e.target.value.trim() ? e.target.value : "Rascunho");
-                    clearValidationFeedback();
-                  }}
-                  className="w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-sm font-semibold text-slate-900 outline-none placeholder:font-normal placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
-                  title="Nome usado ao salvar"
-                />
-              )}
+              <div className="truncate text-sm font-semibold text-slate-800">
+                {viewingSavedOnly
+                  ? (activeModelDetail?.model.name ?? modelName)
+                  : editingSourceId
+                    ? modelName
+                    : draftLabel}
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowStructureDialog(true)}
-              disabled={viewingSavedOnly}
-              className="shrink-0 rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
-              title={
-                viewingSavedOnly
-                  ? "Somente leitura neste modelo salvo"
-                  : "Estrutura do modelo"
-              }
-            >
-              <Settings className="h-4 w-4" />
-            </button>
             <button
               type="button"
               onClick={() => setShowBuilder((v) => !v)}
@@ -1798,6 +2099,9 @@ export function GLMStudio({
                       semanticType={col.semantic_type}
                       expanded={expanded}
                       selectedForOneWay={selectedVar === col.name}
+                      selectedVariantId={
+                        selectedVariant?.column === col.name ? selectedVariant.id : null
+                      }
                       disabled={viewingSavedOnly}
                       reorderMode={varReorderMode && !viewingSavedOnly}
                       selectedForReorder={reorderVarId === col.name}
@@ -1812,6 +2116,7 @@ export function GLMStudio({
                       onToggleRoot={() => toggleRoot(col.name, col.semantic_type)}
                       onToggleVariant={(vid) => toggleVariant(col.name, vid)}
                       onClickName={() => selectVarForOneWay(col.name)}
+                      onClickVariant={(vid) => selectVariantForOneWay(col.name, vid)}
                       onOpenSettings={() => setSettingsColumn(col.name)}
                       onEditVariant={(vid) =>
                         setVariantDialog({ column: col.name, variantId: vid })
@@ -1910,7 +2215,7 @@ export function GLMStudio({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-bold text-slate-900">
-                    {activeModelDetail.model.name}
+                    {analyzingDraft ? draftLabel : activeModelDetail.model.name}
                   </h2>
                   <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold uppercase text-indigo-700">
                     {activeModelDetail.model.family} · {activeModelDetail.model.link}
@@ -2018,7 +2323,10 @@ export function GLMStudio({
           <VariableSelector
             variables={variableOptions}
             selected={selectedVar}
-            onSelect={setSelectedVar}
+            onSelect={(name) => {
+              setSelectedVar(name);
+              setSelectedVariant(null);
+            }}
           />
 
           {diagnostic ? (
@@ -2026,6 +2334,7 @@ export function GLMStudio({
               diagnostic={diagnostic}
               loading={diagLoading}
               onBandingChange={handleBandingChange}
+              onBandingReset={() => void handleBandingReset()}
               confidenceLevel={cfg.confidence_level}
               showTableInitially={false}
             />
@@ -2114,7 +2423,11 @@ export function GLMStudio({
           onClose={() => setShowStructureDialog(false)}
           onChange={(patch) => {
             clearValidationFeedback();
-            if ("modelName" in patch) setModelName(String(patch.modelName));
+            if ("modelName" in patch) {
+              const next = String(patch.modelName);
+              setModelName(next);
+              setDraftLabel(isDefaultDraftName(next) ? "Rascunho" : next.trim());
+            }
             if ("family" in patch) setFamily(patch.family as FamilyType);
             if ("link" in patch) setLink(patch.link as LinkType);
             if ("tweediePower" in patch) setTweediePower(Number(patch.tweediePower));
@@ -2134,9 +2447,7 @@ export function GLMStudio({
         <SaveModelDialog
           defaultName={
             editingSourceName ||
-            (modelName && modelName !== "Rascunho"
-              ? modelName
-              : `GLM ${models.filter((m) => !isDraftModelId(m.id)).length + 1}`)
+            (isDefaultDraftName(draftLabel) ? nextModeloName(models) : draftLabel)
           }
           canOverwrite={Boolean(editingSourceId && !isDraftModelId(editingSourceId))}
           overwriteLabel={editingSourceName}
@@ -2152,7 +2463,10 @@ export function GLMStudio({
           message="Há um rascunho em andamento. Editar este modelo substitui o rascunho atual no Builder."
           confirmLabel="Substituir rascunho"
           cancelLabel="Cancelar"
-          onClose={() => setPendingEditModelId(null)}
+          onClose={() => {
+            pendingStructureAfterEdit.current = false;
+            setPendingEditModelId(null);
+          }}
           onConfirm={() => void applyEditModel(pendingEditModelId)}
         />
       )}

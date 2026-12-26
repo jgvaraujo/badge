@@ -157,7 +157,7 @@ def save_model_from_draft(request: Request, payload: SaveModelRequest) -> dict[s
     try:
         record = store.promote_draft(
             dataset_id=payload.dataset_id,
-            name=payload.name,
+            name=store.resolve_saved_model_name(payload.dataset_id, payload.name),
             description=payload.description,
             overwrite_model_id=payload.overwrite_model_id if payload.mode == "overwrite" else None,
             parent_model_id=payload.parent_model_id,

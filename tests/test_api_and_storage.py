@@ -250,3 +250,47 @@ def test_full_api_workflow(tmp_path: Path) -> None:
     assert client.delete(f"/api/models/{mid_lin}").status_code == 200
     assert client.delete(f"/api/datasets/{ds_id}").status_code == 200
     assert client.get("/api/datasets").json() == []
+
+
+def test_save_rascunho_uses_incremental_modelo_name(tmp_path: Path) -> None:
+    app = create_app(tmp_path)
+    client = TestClient(app)
+    ds_resp = client.post("/api/datasets/sample", json={"name": "Name Demo", "n_rows": 400})
+    assert ds_resp.status_code == 200
+    ds_id = ds_resp.json()["id"]
+    fit_payload = {
+        "dataset_id": ds_id,
+        "name": "Rascunho",
+        "family": "poisson",
+        "link": "auto",
+        "target": "claim_count",
+        "exposure": "exposure",
+        "terms": [],
+    }
+
+    fit1 = client.post("/api/models/fit", json=fit_payload)
+    assert fit1.status_code == 200
+    save1 = client.post(
+        "/api/models/save",
+        json={"dataset_id": ds_id, "name": "Rascunho", "mode": "new"},
+    )
+    assert save1.status_code == 200
+    assert save1.json()["model"]["name"] == "Modelo 1"
+
+    fit2 = client.post("/api/models/fit", json=fit_payload)
+    assert fit2.status_code == 200
+    save2 = client.post(
+        "/api/models/save",
+        json={"dataset_id": ds_id, "name": "Rascunho", "mode": "new"},
+    )
+    assert save2.status_code == 200
+    assert save2.json()["model"]["name"] == "Modelo 2"
+
+    fit3 = client.post("/api/models/fit", json=fit_payload)
+    assert fit3.status_code == 200
+    save_named = client.post(
+        "/api/models/save",
+        json={"dataset_id": ds_id, "name": "Freq Custom", "mode": "new"},
+    )
+    assert save_named.status_code == 200
+    assert save_named.json()["model"]["name"] == "Freq Custom"

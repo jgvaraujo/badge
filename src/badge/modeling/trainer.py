@@ -355,8 +355,7 @@ def _extract_parameter_table(
                     )
         else:
             formula_cols = meta.get("formula_columns") or [design_key]
-            # Single-base: report slope on original transform scale
-            # Multi-base (poly): one row per power
+            # One slope per transformed basis (poly emits only x^p)
             for design_col in formula_cols:
                 scaler = numeric_scalers[design_col]
                 scale = scaler["scale"]

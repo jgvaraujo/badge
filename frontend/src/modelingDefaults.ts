@@ -96,7 +96,7 @@ export function defaultVariantLabel(transform: TransformSpec, termType: TermType
     case "sqrt":
       return "sqrt(x)";
     case "poly":
-      return `Polinômio grau ${transform.degree ?? 2}`;
+      return `x^${transform.degree ?? 2}`;
     case "clip":
       return "Clip";
     case "group":
@@ -226,7 +226,11 @@ export function rootChecked(cfg: VariableModelingConfig): boolean {
 export function transformSummary(v: TermVariant): string {
   const t = v.transform;
   if (t.kind === "identity") return v.term_type === "linear" ? "linear" : v.term_type;
-  if (t.kind === "poly") return `poly${t.degree ?? 2}`;
+  if (t.kind === "poly") return `x^${t.degree ?? 2}`;
+  if (t.kind === "log") return "log(x)";
+  if (t.kind === "log1p") return "log1p(x)";
+  if (t.kind === "sqrt") return "sqrt(x)";
+  if (t.kind === "clip") return "clip(x)";
   if (t.kind === "group") {
     const n = new Set(Object.values(t.group_map ?? {})).size;
     return `grupos(${n})`;

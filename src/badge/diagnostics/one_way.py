@@ -15,10 +15,44 @@ from badge.data.schema import DatasetSchema, DisplayBandingSpec
 from badge.modeling.spec import TermSpec
 from badge.modeling.transforms import (
     TransformSpec,
+    apply_transform_bases,
     evaluate_transform_effect,
     evaluate_transform_effect_se,
 )
 from badge.storage.workspace import WorkspaceStore
+
+
+def _prepare_variant_axis(
+    df: pl.DataFrame,
+    variable: str,
+    transform: TransformSpec | None,
+) -> tuple[pl.DataFrame, str, bool | None]:
+    """Build the One-Way axis for a transformed variant.
+
+    Returns ``(df, axis_column, force_numeric)``. ``force_numeric`` is True/False
+    when the transform dictates the axis type, otherwise None.
+    """
+    if transform is None:
+        return df, variable, None
+    if transform.kind == "group" and transform.group_map:
+        mapping = {str(k): str(v) for k, v in transform.group_map.items()}
+        axis = "_ow_axis"
+        df = df.with_columns(
+            pl.col(variable).cast(pl.String).fill_null("(Missing)").replace(mapping).alias(axis)
+        )
+        return df, axis, False
+    if transform.is_identity():
+        return df, variable, None
+
+    raw = df[variable].cast(pl.Float64, strict=False).to_numpy().astype(np.float64)
+    out = np.full(raw.shape, np.nan, dtype=np.float64)
+    finite = np.isfinite(raw)
+    if finite.any():
+        bases = apply_transform_bases(raw[finite], transform)
+        out[finite] = np.asarray(bases[0][1], dtype=np.float64)
+    axis = "_ow_axis"
+    df = df.with_columns(pl.Series(axis, out, dtype=pl.Float64))
+    return df, axis, True
 
 
 def _inv_link(eta: float, link: str) -> float:
@@ -48,6 +82,8 @@ def compute_one_way_diagnostic(
     variable: str,
     banding_override: DisplayBandingSpec | None = None,
     confidence_level: float = 0.95,
+    variant_id: str | None = None,
+    transform_override: TransformSpec | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute One-Way diagnostic series for any variable (modeled or unmodeled).
 
@@ -85,6 +121,10 @@ def compute_one_way_diagnostic(
 
     spec_terms_raw = artifact.get("spec", {}).get("terms", [])
     matched_terms = [t for t in spec_terms_raw if t.get("column") == variable]
+    if variant_id:
+        matched_terms = [
+            t for t in matched_terms if str(t.get("variant_id", "basic")) == variant_id
+        ]
     is_modeled = len(matched_terms) > 0
     # Prefer a categorical/ordinal variant for banding axis; else first term
     matched_term = next(
@@ -92,6 +132,23 @@ def compute_one_way_diagnostic(
         matched_terms[0] if matched_terms else None,
     )
     term_type = matched_term["term_type"] if matched_term else None
+    view_transform: TransformSpec | None = None
+    if variant_id:
+        if transform_override is not None:
+            view_transform = (
+                transform_override
+                if isinstance(transform_override, TransformSpec)
+                else TransformSpec.model_validate(transform_override)
+            )
+        elif matched_term is not None:
+            view_transform = TransformSpec.model_validate(
+                matched_term.get("transform") or {"kind": "identity"}
+            )
+    display_name = variable
+    if variant_id and matched_term is not None:
+        display_name = f"{variable} · {matched_term.get('label') or variant_id}"
+    elif variant_id:
+        display_name = f"{variable} · {variant_id}"
     numeric_scalers: dict[str, dict[str, float]] = artifact.get("numeric_scalers", {})
     term_meta: dict[str, dict[str, Any]] = artifact.get("term_meta", {})
     poly_cov: dict[str, list[list[float]]] = artifact.get("poly_cov", {})
@@ -102,19 +159,33 @@ def compute_one_way_diagnostic(
         col_schema.semantic_type in {"integer", "float"} or can_linear
     )
 
+    df, axis_col, force_numeric = _prepare_variant_axis(df, variable, view_transform)
+    if force_numeric is True:
+        use_numeric_x = True
+        is_linear_term = True if is_modeled else is_linear_term
+    elif force_numeric is False:
+        use_numeric_x = False
+        is_linear_term = False
+        if matched_term is None:
+            term_type = "categorical"
+
     banding_for_display = banding_override or col_schema.display_banding
     if use_numeric_x and banding_for_display is None:
         banding_for_display = DisplayBandingSpec(strategy="exposure_quantile", n_bins=10)
 
-    effective_schema = col_schema
-    if is_linear_term and col_schema.semantic_type not in {"integer", "float"} and can_linear:
-        effective_schema = col_schema.model_copy(
+    effective_schema = col_schema.model_copy(update={"name": axis_col})
+    if force_numeric is False:
+        effective_schema = effective_schema.model_copy(update={"semantic_type": "categorical"})
+    elif use_numeric_x:
+        effective_schema = effective_schema.model_copy(
             update={
                 "semantic_type": "float",
                 "display_banding": banding_for_display,
             }
         )
-        df = df.with_columns(pl.col(variable).cast(pl.Float64, strict=False).alias(variable))
+        df = df.with_columns(pl.col(axis_col).cast(pl.Float64, strict=False).alias(axis_col))
+        if variable in df.columns:
+            df = df.with_columns(pl.col(variable).cast(pl.Float64, strict=False).alias("_raw_x"))
 
     banded_df, _ordered_labels, cuts = assign_display_bands(
         df=df,
@@ -134,11 +205,12 @@ def compute_one_way_diagnostic(
         pl.col("fitted_mu").sum().alias("mu_sum"),
     ]
     if is_numeric:
+        raw_x_col = "_raw_x" if "_raw_x" in df.columns else axis_col
         agg_exprs.append(
-            (pl.col(variable).cast(pl.Float64) * pl.col("_denom")).sum().alias("wx_sum")
+            (pl.col(raw_x_col).cast(pl.Float64) * pl.col("_denom")).sum().alias("wx_sum")
         )
         agg_exprs.append(
-            pl.when(pl.col(variable).is_not_null())
+            pl.when(pl.col(raw_x_col).is_not_null())
             .then(pl.col("_denom"))
             .otherwise(0.0)
             .sum()
@@ -159,6 +231,10 @@ def compute_one_way_diagnostic(
         for row in param_table
         if row.get("source_column") == variable or row.get("term") == variable
     ]
+    if variant_id:
+        var_params = [
+            row for row in var_params if str(row.get("variant_id", "basic")) == variant_id
+        ]
     base_levels: dict[str, str] = artifact.get("base_levels", {})
     eta_base_all = _compute_base_eta(artifact)
     # Categorical params: prefer the first categorical/ordinal variant's levels
@@ -342,7 +418,7 @@ def compute_one_way_diagnostic(
     return {
         "model_id": model_id,
         "dataset_id": model_rec.dataset_id,
-        "variable": variable,
+        "variable": display_name,
         "semantic_type": col_schema.semantic_type,
         "is_numeric": is_numeric,
         "is_modeled": is_modeled,
@@ -372,6 +448,9 @@ def compute_one_way_univariate(
     weight: str | None = None,
     banding_override: DisplayBandingSpec | None = None,
     confidence_level: float = 0.95,
+    variant_id: str | None = None,
+    transform_override: TransformSpec | dict[str, Any] | None = None,
+    variant_label: str | None = None,
 ) -> dict[str, Any]:
     """One-Way observed + exposure only (no fitted model required)."""
     schema: DatasetSchema = store.get_schema(dataset_id)
@@ -390,16 +469,34 @@ def compute_one_way_univariate(
 
     can_linear = bool(col_schema.can_be_linear) or column_can_be_linear(df[variable])
     use_numeric_x = col_schema.semantic_type in {"integer", "float"} or can_linear
+    view_transform: TransformSpec | None = None
+    if transform_override is not None:
+        view_transform = (
+            transform_override
+            if isinstance(transform_override, TransformSpec)
+            else TransformSpec.model_validate(transform_override)
+        )
+    df, axis_col, force_numeric = _prepare_variant_axis(df, variable, view_transform)
+    if force_numeric is True:
+        use_numeric_x = True
+    elif force_numeric is False:
+        use_numeric_x = False
+    display_name = (
+        f"{variable} · {variant_label or variant_id}" if variant_id else variable
+    )
+
     banding_for_display = banding_override or col_schema.display_banding
     if use_numeric_x and banding_for_display is None:
         banding_for_display = DisplayBandingSpec(strategy="exposure_quantile", n_bins=10)
 
-    effective_schema = col_schema
-    if use_numeric_x and col_schema.semantic_type not in {"integer", "float"} and can_linear:
-        effective_schema = col_schema.model_copy(
+    effective_schema = col_schema.model_copy(update={"name": axis_col})
+    if force_numeric is False:
+        effective_schema = effective_schema.model_copy(update={"semantic_type": "categorical"})
+    elif use_numeric_x:
+        effective_schema = effective_schema.model_copy(
             update={"semantic_type": "float", "display_banding": banding_for_display}
         )
-        df = df.with_columns(pl.col(variable).cast(pl.Float64, strict=False).alias(variable))
+        df = df.with_columns(pl.col(axis_col).cast(pl.Float64, strict=False).alias(axis_col))
 
     banded_df, _ordered_labels, cuts = assign_display_bands(
         df=df,
@@ -419,10 +516,10 @@ def compute_one_way_univariate(
     ]
     if is_numeric:
         agg_exprs.append(
-            (pl.col(variable).cast(pl.Float64) * pl.col("_denom")).sum().alias("wx_sum")
+            (pl.col(axis_col).cast(pl.Float64) * pl.col("_denom")).sum().alias("wx_sum")
         )
         agg_exprs.append(
-            pl.when(pl.col(variable).is_not_null())
+            pl.when(pl.col(axis_col).is_not_null())
             .then(pl.col("_denom"))
             .otherwise(0.0)
             .sum()
@@ -481,7 +578,7 @@ def compute_one_way_univariate(
     return {
         "model_id": None,
         "dataset_id": dataset_id,
-        "variable": variable,
+        "variable": display_name,
         "semantic_type": col_schema.semantic_type,
         "is_numeric": is_numeric,
         "is_modeled": False,
